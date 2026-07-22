@@ -65,11 +65,31 @@ def test_volumes_match_the_voxel_count():
         assert row.volume == pytest.approx(counts[row.object_id] * VOXEL)
 
 
-def test_diameter_is_the_equivalent_sphere():
+def test_anisotropy_is_a_default_object_column():
+    """Every object row carries a principal-axis anisotropy, with no mesh required."""
     labels, _ = labelled(2)
-    for row in extract_objects(labels, SPACING):
-        expected = 2 * (3 * row.volume / (4 * np.pi)) ** (1 / 3)
-        assert row.diameter == pytest.approx(expected)
+    rows = extract_objects(labels, SPACING)
+    assert rows, "expected object rows"
+    for row in rows:
+        assert np.isfinite(row.anisotropy)
+        assert row.anisotropy >= 1.0 - 1e-9      # major/minor ratio
+
+
+def test_anisotropy_flags_an_elongated_object():
+    """A long thin column reads more anisotropic than a near-cube."""
+    shape = (30, 30, 30)
+    labels = np.zeros(shape, np.int32)
+    labels[4:8, 4:8, 4:8] = 1                    # ~cube
+    labels[2:28, 14:18, 14:18] = 2               # long column in z
+    rows = {r.object_id: r.anisotropy for r in extract_objects(labels, (0.2, 0.2, 0.2))}
+    assert rows[2] > rows[1]
+    assert rows[2] > 2.0
+
+
+def test_equivalent_diameter_is_no_longer_emitted():
+    """Diameter was dropped as redundant with volume; it must not reappear as a column."""
+    assert "Equivalent Diameter" not in ObjectResults.get_headers()
+    assert "Anisotropy" in ObjectResults.get_headers()
 
 
 def test_an_empty_label_volume_yields_no_rows():
@@ -131,16 +151,37 @@ def test_all_seven_in_mask_columns_come_through():
 def test_the_column_set_is_per_object_only():
     """Field-level metrics are omitted, not repeated down every row."""
     headers = ObjectResults.get_headers(just_metrics=True)
-    assert len(headers) == 16
+    # In-mask intensity is gated off by default -- 3 base + 5 shape columns.
+    assert len(headers) == 8
     assert "Object Volume" in headers and "Contact Number" in headers
     # Shape columns come from each object's OWN mesh (object_mesh.mesh_objects); before
     # that existed they could only have carried the largest object's numbers.
-    for shape in ("Sphericity", "Solidity", "Concavity", "Aspect Ratio",
+    for shape in ("Sphericity", "Solidity", "Lateral/Axial Ratio",
                   "Mesh Surface Area", "Mean Curvature <H>"):
         assert shape in headers
+    assert "Concavity" not in headers, "Concavity was dropped (1 - Solidity, redundant)"
     for field_level in ("Connectivity", "Structural Correlation Length",
                         "Maximum Kurtosis", "Speed", "Mean Contact Number"):
         assert field_level not in headers, f"{field_level} is not a per-object metric"
+
+
+def test_in_mask_intensity_is_gated_off_by_default():
+    """The seven in-mask columns are meaningless for a membrane marker, so they are opt-in.
+    Off: absent entirely. On: present, in their fixed position after the base columns."""
+    off = ObjectResults.get_headers(just_metrics=True)
+    on = ObjectResults.get_headers(just_metrics=True, include_mask_intensity=True)
+    in_mask = ["In-Mask MFI", "In-Mask Intensity SD", "In-Mask Intensity CV",
+               "In-Mask Intensity Skewness", "In-Mask Intensity Entropy",
+               "In-Mask Normalized Entropy", "In-Mask Fraction Above 2x Median"]
+    for name in in_mask:
+        assert name not in off, f"{name} must be off by default"
+        assert name in on
+    assert len(on) == len(off) + 7
+    # get_data and get_units track the same gate, so nothing misaligns.
+    row = ObjectResults()
+    assert len(row.get_data(include_mask_intensity=False)) == len(off)
+    assert len(row.get_data(include_mask_intensity=True)) == len(on)
+    assert len(ObjectResults.get_units(include_mask_intensity=True)) == len(on)
 
 
 def test_identity_columns_lead_the_csv(tmp_path):
@@ -181,7 +222,7 @@ def test_a_very_tall_barcode_still_renders(tmp_path):
     matplotlib.use("Agg")
     from visualization.barcode import generate_combined_barcode
 
-    rows = [ObjectResults(object_id=i, volume=float(i), diameter=float(i) ** 0.5,
+    rows = [ObjectResults(object_id=i, volume=float(i), anisotropy=1.0 + i / 1500,
                           contact_number=6.0, mfi=float(i)) for i in range(1, 1500)]
     generate_combined_barcode(rows, str(tmp_path / "tall"), separate_channels=False,
                               results_cls=ObjectResults)

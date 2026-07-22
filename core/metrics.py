@@ -112,8 +112,16 @@ class Metrics(Enum):
     # object's neighbour count, "Mean Contact Number" is the field's average, and a
     # column headed the same in both would make the two silently interchangeable.
     OBJECT_VOLUME = "Object Volume"
-    OBJECT_DIAMETER = "Equivalent Diameter"
     OBJECT_CONTACT_NUMBER = "Contact Number"
+    # Principal-axis elongation of one object: the major/minor axis-length ratio of the
+    # inertia ellipsoid, from the same clamped eigenvalue formula as the field-level Mean
+    # Island Anisotropy. Needs no mesh -- it reads the label region directly -- so it is a
+    # default 3D object metric, unlike the mesh-derived Aspect Ratio.
+    OBJECT_ANISOTROPY = "Anisotropy"
+    # Retired: Equivalent Diameter was a monotonic function of Object Volume (a sphere's
+    # diameter for that volume) and carried no information the volume did not. The enum
+    # member is kept so an old Objects.csv still loads by header name; nothing emits it.
+    OBJECT_DIAMETER = "Equivalent Diameter"
 
     # Identity of the object a row describes, when a supplied instance mask partitions
     # the field into several. Blank on aggregate rows. Present in the contract from the
@@ -156,14 +164,15 @@ class Metrics(Enum):
     MESH_HEIGHT = "Mesh Height"
     # TCell nuc_aspect_ratio: lateral size over axial size, (MIP major + minor)/(2*height).
     # > 1 is a flat/oblate object, ~1 is round. Dimensionless, so it is size-independent.
-    MESH_ASPECT_RATIO = "Aspect Ratio"
+    # The column name spells out lateral/axial: a bare "Aspect Ratio" reads as an in-plane
+    # ratio, which this is not.
+    MESH_ASPECT_RATIO = "Lateral/Axial Ratio"
     MESH_VOLUME_RATIO = "Mesh Volume Ratio"
     # Convexity, as voxel counts (volume / convex-hull volume), matching
     # chromatin-analysis' morph3d_solidity and MATLAB's regionprops3 Solidity. 1 = convex;
-    # lower = more lobed. Concavity is its complement and is reported for readers who
-    # think in "how much of the hull is empty".
+    # lower = more lobed. Its complement (1 - Solidity) is not reported separately -- it
+    # carried no information Solidity does not.
     MESH_SOLIDITY = "Solidity"
-    MESH_CONCAVITY = "Concavity"
 
     # Curvature of that surface (analysis/volumetric/curvature.py).
     # <H> denotes the area-weighted surface average of the pointwise mean curvature
@@ -181,13 +190,13 @@ class Metrics(Enum):
     CURVATURE_MIN = "Minimum Curvature"
     CURVATURE_MAX = "Maximum Curvature"
 
-    # Where a volume is widest (analysis/volumetric/slice_profile.py). For a stack
-    # through a curved surface or a rounded object, the slice with the most foreground
-    # locates the equator, and its depth is a shape descriptor rather than a
+    # The slice of maximal foreground area (analysis/volumetric/slice_profile.py). For a
+    # stack through a curved surface or a rounded object, the slice with the most
+    # foreground locates the equator, and its depth is a shape descriptor rather than a
     # bookkeeping detail: it moves when the object flattens or tilts.
-    BROADEST_SLICE_INDEX = "Broadest Slice Index"
-    BROADEST_SLICE_DEPTH = "Broadest Slice Depth"
-    BROADEST_SLICE_AREA = "Broadest Slice Area"
+    MAX_AREA_SLICE_INDEX = "Maximal Area Slice Index"
+    MAX_AREA_SLICE_DEPTH = "Maximal Area Slice Depth"
+    MAX_AREA_SLICE_AREA = "Maximal Area Slice Area"
 
     # Intensity distribution WITHIN the segmentation (analysis/volumetric/mask_intensity.py).
     # Distinct from the intensity branch, which describes whichever voxels it was given
@@ -331,8 +340,17 @@ def get_data_limits(
     return limits
 
 
+# QC / fidelity metrics that belong in the CSV but are never drawn on a barcode. The
+# barcode normalises each column across rows, so a value whose only meaningful reading is
+# "≈1 = the mesh is trustworthy" would be stretched into an apparent signal -- a flat check
+# masquerading as biology. These are excluded from every barcode regardless of the user's
+# hidden list; the CSV keeps them, which is where a fidelity check is actually read.
+ALWAYS_HIDDEN_BARCODE_METRICS = frozenset({Metrics.MESH_VOLUME_RATIO.value})
+
+
 def selection_mask(headers: List[str], hidden: List[str] = None) -> List[bool]:
-    """Boolean mask over ``headers``, False for anything named in ``hidden``.
+    """Boolean mask over ``headers``, False for anything named in ``hidden`` -- plus the
+    QC-only metrics in ``ALWAYS_HIDDEN_BARCODE_METRICS``, which are never barcode columns.
 
     Feeds ``visualization.barcode.generate_combined_barcode``'s ``metrics_to_visualize``.
     Matching is by metric *name*, not position, so a mode that adds or drops a family
@@ -342,7 +360,7 @@ def selection_mask(headers: List[str], hidden: List[str] = None) -> List[bool]:
     Unknown names in ``hidden`` are ignored rather than raising: a selection saved for
     one mode is often reused for another where some metrics do not exist.
     """
-    if not hidden:
-        return [True] * len(headers)
-    hidden_set = {h.strip() for h in hidden if h and h.strip()}
+    hidden_set = set(ALWAYS_HIDDEN_BARCODE_METRICS)
+    if hidden:
+        hidden_set |= {h.strip() for h in hidden if h and h.strip()}
     return [header not in hidden_set for header in headers]

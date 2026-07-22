@@ -253,6 +253,16 @@ class FlowResults(ResultsBase):
     def get_dict_data(self) -> dict:
         return dict(zip(self.get_metrics(), self.get_data()))
 
+    def is_populated(self) -> bool:
+        """True if the flow branch actually produced a value.
+
+        A static z-stack (one timepoint, or fewer than the flow window needs) cannot be
+        analysed for motion, so every field here is NaN. The writer and the barcode use
+        this to drop the seven flow columns rather than paint a row of meaningless black
+        cells -- see the ``include_flow`` handling in ``_resolve``.
+        """
+        return bool(np.any(np.isfinite(np.array(self.get_data(), dtype=float))))
+
 
 @dataclass
 class IntensityResults(ResultsBase):
@@ -328,7 +338,6 @@ class MeshResults(ResultsBase):
             Metrics.MESH_ASPECT_RATIO,
             Metrics.MESH_VOLUME_RATIO,
             Metrics.MESH_SOLIDITY,
-            Metrics.MESH_CONCAVITY,
             Metrics.CURVATURE_MEAN,
             Metrics.CURVATURE_INVAGINATION,
             Metrics.CURVATURE_CONCAVE,
@@ -342,7 +351,6 @@ class MeshResults(ResultsBase):
             Units.NONE,
             Units.LENGTH,
             Units.LENGTH,
-            Units.NONE,
             Units.NONE,
             Units.NONE,
             Units.NONE,
@@ -364,7 +372,6 @@ class MeshResults(ResultsBase):
         "aspect_ratio",
         "volume_ratio",
         "solidity",
-        None,                             # Concavity = 1 - Solidity
         "mean_curvature",
         "invagination_ratio",
         "concave_ratio",
@@ -478,23 +485,23 @@ class SliceProfileResults(ResultsBase):
 
     Everything else in the volumetric branch reduces a stack to one number per
     timepoint and so cannot say *where* in depth anything happened. For a stack through
-    a curved surface or a rounded object the broadest slice locates the equator, and it
-    moves when the object flattens, tilts, or drifts through the focal range.
+    a curved surface or a rounded object the maximal-area slice locates the equator, and
+    it moves when the object flattens, tilts, or drifts through the focal range.
 
     The depth is measured from the first *analysed* slice, so it is unaffected by a
     z-range restriction -- but that also means it is not an absolute stage position.
     """
 
-    broadest_index: float = np.nan
-    broadest_depth: float = np.nan
-    broadest_area: float = np.nan
+    max_area_index: float = np.nan
+    max_area_depth: float = np.nan
+    max_area_area: float = np.nan
 
     @classmethod
     def get_metrics(cls, mode: AnalysisMode = None) -> List[Metrics]:
         return [
-            Metrics.BROADEST_SLICE_INDEX,
-            Metrics.BROADEST_SLICE_DEPTH,
-            Metrics.BROADEST_SLICE_AREA,
+            Metrics.MAX_AREA_SLICE_INDEX,
+            Metrics.MAX_AREA_SLICE_DEPTH,
+            Metrics.MAX_AREA_SLICE_AREA,
         ]
 
     @classmethod
@@ -502,7 +509,7 @@ class SliceProfileResults(ResultsBase):
         return [Units.SLICE_INDEX, Units.LENGTH, Units.FRACTION_FOV]
 
     def get_data(self) -> List[float]:
-        return [self.broadest_index, self.broadest_depth, self.broadest_area]
+        return [self.max_area_index, self.max_area_depth, self.max_area_area]
 
     def get_dict_data(self, mode: AnalysisMode = None) -> dict:
         return dict(zip(self.get_metrics(mode), self.get_data()))
@@ -762,6 +769,25 @@ OPTIONAL_FAMILIES = (
 )
 
 
+def flow_is_populated(results, mode) -> bool:
+    """Whether the optical-flow branch carries data across ``results``.
+
+    Only ever answers False in a **volumetric** mode: the 2D modes always emit flow, so
+    the reference schema stays byte-identical whatever a given 2D run's flow happens to
+    be. In a volumetric mode a static z-stack -- one timepoint, or too few for the flow
+    window -- produces an all-NaN flow branch, and this returns False so the seven flow
+    columns are dropped rather than painted black.
+    """
+    if mode is not None and not isinstance(mode, AnalysisMode):
+        mode = get_mode(mode)
+    if not _volumetric(mode):
+        return True
+    return any(
+        getattr(r, "flow", None) is not None and r.flow.is_populated()
+        for r in results
+    )
+
+
 def _resolve(mode, **switches):
     """Normalise the mode and the optional-family switches.
 
@@ -769,7 +795,13 @@ def _resolve(mode, **switches):
     Each family defaults to what the mode supports; passing the switch explicitly forces
     it either way. Returns ``(mode, with_flow, enabled)`` where ``enabled`` maps each
     family's switch name to a bool.
+
+    ``include_flow`` is accepted alongside the family switches but is not one of them: it
+    can only *suppress* the flow branch a mode already supports (for a static z-stack),
+    never force it on where the mode has no time axis.
     """
+    include_flow = switches.pop("include_flow", None)
+
     known = {family.switch for family in OPTIONAL_FAMILIES}
     unknown = set(switches) - known
     if unknown:
@@ -780,7 +812,14 @@ def _resolve(mode, **switches):
 
     if mode is not None and not isinstance(mode, AnalysisMode):
         mode = get_mode(mode)
-    with_flow = True if mode is None else mode.supports_flow
+    base_flow = True if mode is None else mode.supports_flow
+    # include_flow can only suppress flow in a VOLUMETRIC mode. The 2D modes always emit
+    # their flow columns whatever a caller passes, so the published reference schema stays
+    # byte-identical -- the suppression exists only for static z-stacks (xyzt).
+    if include_flow is None or not _volumetric(mode):
+        with_flow = base_flow
+    else:
+        with_flow = base_flow and bool(include_flow)
 
     enabled = {}
     for family in OPTIONAL_FAMILIES:

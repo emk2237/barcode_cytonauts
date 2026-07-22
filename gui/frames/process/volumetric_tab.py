@@ -9,11 +9,11 @@ from gui.config import BarcodeConfigGUI, InputConfigGUI
 
 
 def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: InputConfigGUI):
-    """Create the volumetric (3D) settings tab.
+    """Create the Volumetric settings tab.
 
-    A separate tab rather than additions to the existing branch tabs, so the 2D
-    preview code paths are untouched. Every control here is inert unless "Enable
-    Volumetric (3D) Analysis" is ticked.
+    A separate tab rather than additions to the existing branch tabs, so the 2D preview
+    code paths are untouched. Every control here is inert unless "Volumetric Analysis"
+    is ticked on the Execution Settings tab.
     """
     frame = ttk.Frame(parent)
 
@@ -86,12 +86,19 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         else:
             mode_state.config(
                 text="Volumetric analysis is OFF — nothing on this tab is used. Tick "
-                     "“Volumetric (3D) Analysis” on the Execution Settings tab to turn it on.",
+                     "“Volumetric Analysis” on the Execution Settings tab to turn it on.",
                 fg="#b45309")
 
     cv.analysis_mode.trace_add("write", _show_mode)
     _show_mode()
     row_idx += 1
+
+    # The "Reading the file" prose block (a channel note mirroring Execution Settings,
+    # plus a "here's what lives on this tab" paragraph) was removed as too wordy -- the
+    # user found it superfluous. The facts it carried are still covered where they bite:
+    # the channel/Parse-All conflict is warned on the Execution tab next to those very
+    # controls, and the "list T,Z,Y,X, never C" rule is in the Axis Order Override
+    # tooltip. Nothing behavioural changed; only the on-screen explanatory text is gone.
 
     tk.Label(frame, text="Voxel Size", font=header).grid(
         row=row_idx, column=0, columnspan=3, sticky="w", padx=(5, 5), pady=(10, 5)
@@ -136,11 +143,12 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
     )
     create_popup(
         frame,
-        "The true axis order, one letter per dimension, for a file whose header is "
-        "wrong -- for example 'TZYX' for a stack that declares 'ZCYX' because the "
-        "microscope wrote its timepoints into ImageJ's 'channels' field. Leave blank "
-        "to trust the file. BARCODE never guesses an axis order, but it will accept "
-        "being told: a wrong entry here silently reinterprets every axis, so check it "
+        "The true axis order for a file whose header is wrong or undeclared. List the "
+        "REAL axes T, Z, Y, X (or just Z, Y, X for a single volume) — never C.\n\n"
+        "The channel is chosen on Execution Settings and taken out first, so the override "
+        "describes what is left. A 5D T,Z,C,Y,X file is written 'TZYX' here, not 'TZCYX'.\n\n"
+        "Leave blank to trust the file. BARCODE never guesses an axis order but will "
+        "accept being told; a wrong entry silently reinterprets every axis, so check it "
         "against the shape the log prints.",
         row_idx, axes_label,
     )
@@ -341,9 +349,10 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         frame,
         row_idx,
         cv.segmentation_enabled,
-        "Use Segmentation Masks",
-        "Use a pre-computed mask as the binarization instead of intensity thresholding. "
-        "The mask is located per image via the pattern and template below.",
+        "Use Existing Segmentation Masks",
+        "Use a pre-computed mask (e.g. from Cellpose) as the binarization instead of "
+        "intensity thresholding. BARCODE does not create the mask; it locates an existing "
+        "one per image via the pattern and template below.",
     )
     row_idx += 2
 
@@ -451,14 +460,26 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
 
     padding_label = tk.Label(frame, text="Crop Padding [voxels]")
     padding_label.grid(row=row_idx, column=0, sticky="w", padx=5, pady=5)
-    ttk.Spinbox(
+    padding_spin = ttk.Spinbox(
         frame, from_=0, to=50, increment=1, textvariable=cv.crop_padding_vox, width=7
-    ).grid(row=row_idx, column=1, padx=5, pady=5)
+    )
+    padding_spin.grid(row=row_idx, column=1, padx=5, pady=5)
     create_popup(
         frame, "Voxels of margin kept around the mask bounding box. Only has an effect "
         "when 'Crop to the Mask's Bounding Box' is on.",
         row_idx, padding_label,
     )
+
+    # Padding is only read inside _crop_to_mask_bbox, which runs only when crop_to_mask
+    # is on (analysis/volumetric/resample.py). Grey it when cropping is off so it does
+    # not look like a live setting.
+    def _apply_crop_dependency(*_args):
+        on = bool(cv.crop_to_mask.get())
+        padding_spin.config(state="normal" if on else "disabled")
+        padding_label.config(fg="black" if on else "gray60")
+
+    cv.crop_to_mask.trace_add("write", _apply_crop_dependency)
+    _apply_crop_dependency()
     row_idx += 1
 
     tk.Label(frame, text="Branch Parameters", font=header).grid(
@@ -510,7 +531,7 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         frame,
         row_idx,
         cv.intensity_use_mask,
-        "Intensity Histogram Inside Mask Only",
+        "Restrict Intensity Histogram to Mask",
         "Build the intensity distribution from voxels inside the segmentation only. This "
         "removes the background peak and changes the metrics substantially, so masked and "
         "unmasked runs are not comparable with each other.",
@@ -695,8 +716,8 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         frame,
         row_idx,
         cv.enable_slice_profile,
-        "Broadest Slice & Clipping Flag",
-        "Add the index, depth and area of the widest z slice -- the only metrics that "
+        "Maximal Area Slice & Clipping Flag",
+        "Add the index, depth and area of the maximal area z slice -- the only metrics that "
         "say WHERE in depth something is, rather than reducing the stack to one number. "
         "For a stack through a curved surface or a rounded object it locates the "
         "equator, and it moves when the object flattens or tilts. Also raises flag "
@@ -707,7 +728,7 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
     )
     row_idx += 2
 
-    create_option_section(
+    _w_curvrange = create_option_section(
         frame,
         row_idx,
         cv.enable_curvature_range,
@@ -715,8 +736,9 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         "Add the extremes of the curvature field. Mean Curvature <H> averages the two "
         "principal curvatures together, so a saddle -- sharply curved both ways -- "
         "averages towards zero and reads as flat. These keep the most concave and most "
-        "convex parts of the surface apart. Needs the mesh family, so it also needs a "
-        "segmentation.",
+        "convex parts of the surface apart. Builds on the mesh curvature, so it needs "
+        "both Build Surface Mesh and Measure Surface Curvature on (in Surface Meshing "
+        "below).",
     )
     row_idx += 2
 
@@ -865,7 +887,7 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         frame,
         row_idx,
         cv.flow_use_mask,
-        "Flow Metrics Inside Mask Only",
+        "Restrict Flow to Mask",
         "Restrict the flow metrics to voxels inside the segmentation. On by default "
         "because the analysed field is the whole acquired volume and the object occupies "
         "a small part of it, so background noise velocities would otherwise dominate the "
@@ -898,14 +920,47 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         frame,
         row_idx,
         cv.mesh_enabled,
-        "Mesh the Segmented Surface",
-        "Build a triangulated surface of the segmented object and measure it: volume, "
-        "surface area, sphericity, equivalent sphere radius and height. Adds nine "
-        "columns to the CSV and barcode. Requires a segmentation mask and an isotropic "
-        "grid, so it needs Use Segmentation Masks and Resample to Isotropic Voxels. "
-        "Costs roughly 8 s per analysed timepoint.",
+        "Build Surface Mesh",
+        "OFF by default; meshing runs only when this is ticked. It builds a triangulated "
+        "surface and measures it: volume, surface area, sphericity, equivalent sphere "
+        "radius and height (nine columns). With Use Existing Segmentation Masks on it "
+        "meshes that mask; without one it meshes the intensity-thresholded volume, and "
+        "the log says which was used. Needs an isotropic grid, so keep Resample to "
+        "Isotropic Voxels on. Costs roughly 8 s per analysed timepoint.",
     )
     row_idx += 2
+
+    # Meshing is the one branch users most often expect to happen "because it's 3D", so
+    # state plainly whether it will run and what it will mesh -- source depends on whether
+    # a segmentation is configured, decided in analysis/volumetric/run.py.
+    mesh_status = tk.Label(frame, wraplength=640, justify="left", font=("TkDefaultFont", 11))
+    mesh_status.grid(row=row_idx, column=0, columnspan=3, sticky="w", padx=(25, 5), pady=(0, 4))
+
+    def _describe_meshing(*_args):
+        if not cv.mesh_enabled.get():
+            mesh_status.config(
+                text="Meshing is OFF — no mesh columns are produced. Tick “Build Surface "
+                     "Mesh” above to turn it on.",
+                fg="gray45")
+        elif cv.segmentation_enabled.get():
+            mesh_status.config(
+                text="Meshing is ON — it will mesh the segmentation mask.", fg="#15803d")
+        else:
+            mesh_status.config(
+                text="Meshing is ON — with no segmentation it will mesh the "
+                     "intensity-thresholded volume (set by Threshold Offset).",
+                fg="#15803d")
+
+    cv.mesh_enabled.trace_add("write", _describe_meshing)
+    cv.segmentation_enabled.trace_add("write", _describe_meshing)
+    _describe_meshing()
+    row_idx += 1
+
+    # Everything from here to the end of the meshing section only does anything when
+    # meshing is on -- curvature rides on the mesh, and the geometry/smoothing settings
+    # shape it. Rather than name each of ~15 widgets, the whole block is greyed by grid
+    # row when "Build Surface Mesh" is off, so a dead control never looks live.
+    mesh_first_row = row_idx
 
     create_option_section(
         frame,
@@ -918,25 +973,19 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
     )
     row_idx += 2
 
-    create_option_section(
-        frame,
-        row_idx,
-        cv.curvature_exclude_caps,
-        "Curvature: Exclude Top & Bottom Caps",
-        "Drop faces in the lowest and highest z bin before measuring curvature. Worth "
-        "turning on only when the segmentation is genuinely clipped by the ends of the "
-        "stack, where that flat surface is an artefact of the acquisition rather than "
-        "the object. For an object sitting entirely inside the imaged volume this "
-        "discards real surface. Off by default.",
-    )
-    row_idx += 2
-
+    # curvature_exclude_caps is intentionally not exposed here. It drops faces in the
+    # lowest and highest z bin, which only makes sense for a segmentation genuinely
+    # clipped by the ends of the stack -- a niche acquisition-artefact correction that
+    # discards real surface on any object sitting inside the volume. It stays in
+    # VolumetricConfig (default False) and is settable from a Settings.yaml or script for
+    # that rare case; it does not belong beside the everyday curvature controls.
     outlier_label = tk.Label(frame, text="Curvature Outlier Limit (0 = keep all)")
     outlier_label.grid(row=row_idx, column=0, sticky="w", padx=5, pady=5)
-    ttk.Spinbox(
+    outlier_spin = ttk.Spinbox(
         frame, from_=0.0, to=100.0, increment=0.5,
         textvariable=cv.curvature_outlier_limit, width=7
-    ).grid(row=row_idx, column=1, padx=5, pady=5)
+    )
+    outlier_spin.grid(row=row_idx, column=1, padx=5, pady=5)
     create_popup(
         frame,
         "Drop faces whose mean curvature exceeds this in magnitude. Guards the averages "
@@ -1066,6 +1115,41 @@ def create_volumetric_frame(parent, config: BarcodeConfigGUI, input_config: Inpu
         row_idx, beta_label,
     )
     row_idx += 1
+
+    mesh_last_row = row_idx
+
+    def _apply_mesh_dependency(*_args):
+        on = bool(cv.mesh_enabled.get())
+        for r in range(mesh_first_row, mesh_last_row):
+            for w in frame.grid_slaves(row=r):
+                cls = w.winfo_class()
+                if cls == "TCombobox":
+                    # readonly comboboxes: re-enabling with "normal" would make them
+                    # freely editable, which they are not meant to be.
+                    w.config(state="readonly" if on else "disabled")
+                elif cls in ("TSpinbox", "Checkbutton", "Radiobutton", "TButton", "Entry"):
+                    w.config(state="normal" if on else "disabled")
+                elif cls == "Label" and str(w.cget("text")).strip() not in ("ℹ️", "ℹ"):
+                    w.config(fg="black" if on else "gray60")
+
+        # A further level: the Curvature Outlier Limit only does anything when curvature
+        # is actually being measured. It sits in the loop above (so it greys with the
+        # whole section when meshing is off), then is overridden here to also grey when
+        # meshing is on but "Measure Surface Curvature" is not -- because it configures a
+        # computation that then does not run.
+        curvature_live = on and bool(cv.mesh_curvature.get())
+        outlier_spin.config(state="normal" if curvature_live else "disabled")
+        outlier_label.config(fg="black" if curvature_live else "gray60")
+
+        # "Minimum & Maximum Curvature" (Optional Metrics, above) builds on the same mesh
+        # curvature, so it produces nothing unless curvature is being measured. Grey it on
+        # the same rule -- it lives in another section but its dependency is here.
+        _w_curvrange[0].config(state="normal" if curvature_live else "disabled")
+        _w_curvrange[1].config(fg="black" if curvature_live else "gray60")
+
+    cv.mesh_enabled.trace_add("write", _apply_mesh_dependency)
+    cv.mesh_curvature.trace_add("write", _apply_mesh_dependency)
+    _apply_mesh_dependency()
 
     # Two controls deliberately absent from this section:
     #
