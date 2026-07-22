@@ -34,7 +34,7 @@ from analysis.volumetric.intensity import (
     analyze_intensity_3d,
     analyze_intensity_magnitude,
 )
-from analysis.volumetric.mesh import MeshingError, NucleusMesh, mesh_series
+from analysis.volumetric.mesh import MeshingError, ObjectMesh, mesh_series
 from analysis.volumetric.packing import (
     VolumetricPackingDetail, packing_topology, summarise_packing)
 from analysis.volumetric.provenance import build_range_results
@@ -57,11 +57,22 @@ class VolumetricRunDetail:
     binarization: Optional[VolumetricBinarizationDetail] = None
     intensity: Optional[VolumetricIntensityDetail] = None
     flow: Optional[VolumetricFlowDetail] = None
-    meshes: List[NucleusMesh] = field(default_factory=list)
+    meshes: List[ObjectMesh] = field(default_factory=list)
     packing: List[VolumetricPackingDetail] = field(default_factory=list)
     slice_profile: List[SliceProfileDetail] = field(default_factory=list)
     mask_intensity: List[MaskIntensityDetail] = field(default_factory=list)
     frame_indices: List[int] = field(default_factory=list)
+
+    # One analysed timepoint, kept only when the fingerprint card is enabled. These are
+    # the post-range, post-resampling voxels, so the card cannot show something other
+    # than what was measured.
+    analysed_volume: Optional[np.ndarray] = field(default=None, repr=False)
+    analysed_mask: Optional[np.ndarray] = field(default=None, repr=False)
+    representative_frame: Optional[int] = None
+
+    # One row per segmented object, when an instance mask resolved. A different schema
+    # from ChannelResults, kept apart from it deliberately.
+    object_rows: List = field(default_factory=list, repr=False)
 
 
 def _frame_binary(volumes, masks, frame_idx, vcfg):
@@ -145,6 +156,44 @@ def _mean_of(values) -> float:
 
 
 _channel_warning_shown = False
+_flow_warning_shown = False
+
+# Ratio of the coarsest to the finest voxel edge above which a grid counts as
+# anisotropic. 1% allows for float noise in a spacing read back from file metadata
+# without admitting a real z/xy difference, which is several-fold in practice.
+_ISOTROPY_TOLERANCE = 1.01
+
+
+def _anisotropy_ratio(spacing_zyx) -> float:
+    """Coarsest voxel edge divided by the finest; 1.0 on a cubic grid."""
+    spacing = np.asarray(spacing_zyx, dtype=np.float64)
+    if spacing.size != 3 or not np.all(np.isfinite(spacing)) or spacing.min() <= 0:
+        return 1.0
+    return float(spacing.max() / spacing.min())
+
+
+def warn_if_flow_unsupported(config: BarcodeConfig) -> None:
+    """Say so when Optical Flow is ticked in a mode that cannot compute it.
+
+    xyz walks z with no time axis, so there is no displacement to measure and
+    ``run_slicewise_analysis`` never looks at ``config.modules.optical_flow``. The CLI
+    rejects the combination outright (``scripts/run_barcode.py`` checks
+    ``mode.supports_flow``) but the GUI has no equivalent gate, so the branch was simply
+    dropped: no flow columns, no error, no explanation. Warn instead of raising, so a
+    long batch is not killed by a checkbox. Said once per run.
+    """
+    global _flow_warning_shown
+    if _flow_warning_shown or not getattr(config.modules, "optical_flow", False):
+        return
+    if config.volumetric.mode.supports_flow:
+        return
+    _flow_warning_shown = True
+    print(
+        f"Note: Optical Flow is not available in {config.volumetric.mode.key} mode "
+        f"(it has no time axis), so that branch is being skipped. Use xyzt for flow "
+        f"metrics, or untick Optical Flow to silence this.",
+        flush=True,
+    )
 
 
 def warn_if_channels_dropped(config: BarcodeConfig) -> None:
@@ -194,7 +243,7 @@ def select_frame_indices(n_frames: int, frame_step: int) -> List[int]:
     return indices
 
 
-def summarise_meshes(meshes: List[NucleusMesh]) -> MeshResults:
+def summarise_meshes(meshes: List[ObjectMesh]) -> MeshResults:
     """Reduce per-timepoint meshes to the one row the CSV holds.
 
     Averaged over analysed timepoints, matching how every other volumetric metric is
@@ -286,7 +335,7 @@ def _check_mesh_aggregation(mode: str) -> None:
     )
 
 
-def _export_meshes(filepath: str, meshes: List[NucleusMesh]) -> None:
+def _export_meshes(filepath: str, meshes: List[ObjectMesh]) -> None:
     """Write one OBJ per analysed timepoint, beside the data it came from.
 
     The GUI's *Export Mesh as .OBJ* switch is a bool with nowhere to put the files, so
@@ -358,14 +407,25 @@ def resolve_frame_interval(stack: VolumeStack, config: VolumetricConfig) -> floa
     # prevent, and Speed was then wrong by exactly the factor it was meant to flag.
     from_file = float(stack.exposure_time_s or 0.0)
     have_file_value = bool(getattr(stack, "timing_from_file", False)) and from_file > 0
-    source = "from the file's ImageJ finterval tag" if have_file_value else "(defaulted; the file states no timing)"
+    # The trust flag has to gate the VALUE, not just the wording. This used to compute
+    # have_file_value, use it to pick the message, and then `return from_file or 1.0`
+    # regardless -- so a stack carrying an untrusted finterval was announced as
+    # "(defaulted; the file states no timing)" while Speed was silently divided by that
+    # finterval anyway. `read_series` copies exposure_time_s from file 0 while setting
+    # timing_from_file=False precisely so nothing downstream trusts it, and this trusted
+    # it. On the Jurkat series finterval reads 1, so the number happened to match the
+    # claim; on a file whose finterval holds a z dwell of 0.2 s, Speed came out 5x wrong.
+    interval = from_file if have_file_value else 1.0
+    source = (f"from {getattr(stack, 'timing_source', '') or 'the file'}"
+              if have_file_value
+              else "(defaulted; the file states no timing this branch trusts)")
     print(
-        f"  flow: no frame interval configured; using {from_file or 1.0:g} s {source}. "
+        f"  flow: no frame interval configured; using {interval:g} s {source}. "
         f"If that is not the true spacing between timepoints, set Frame Interval — "
         f"Speed scales inversely with it.",
         flush=True,
     )
-    return from_file or 1.0
+    return interval
 
 
 def _load_masks(
@@ -464,15 +524,33 @@ def _prepare_geometry(
         # default) made the provenance assert the user had not asked, and 3D connectivity
         # and shape metrics on a 4.6x anisotropic grid are exactly what that setting exists
         # to prevent.
-        reason = "no_segmentation" if config.make_isotropic else "not_requested"
-        if config.make_isotropic:
-            print(
-                "  make_isotropic is on but no segmentation resolved, so there is no "
-                "isotropic grid to resample onto; analysing the acquired anisotropic "
-                "voxels. 3D shape and connectivity metrics assume equal spacing.",
-                flush=True,
-            )
-        return stack.data, None, (z_um, xy_um, xy_um), {"isotropic": reason}, None
+        if not config.make_isotropic:
+            return stack.data, None, (z_um, xy_um, xy_um), {"isotropic": "not_requested"}, None
+
+        # No segmentation is not a reason to skip resampling. The isotropic grid is
+        # determined by the acquired spacing alone; the mask was only ever a convenient
+        # target. This used to fall through to the acquired anisotropic voxels with a
+        # printed note, which meant the default-on setting silently did nothing for every
+        # run without a mask -- and 3D shape and connectivity metrics were measured on
+        # voxels several times taller than they are wide.
+        if abs(z_um - xy_um) <= 1e-6:
+            return stack.data, None, (z_um, xy_um, xy_um), {"isotropic": "already"}, None
+
+        from analysis.volumetric.resample import resample_images_to_isotropic
+
+        keys = [f"t{t}" for t in range(n_timepoints)]
+        images_iso, spacing_iso, info = resample_images_to_isotropic(
+            images={key: stack.data[t] for t, key in enumerate(keys)},
+            image_spacings={key: (xy_um, xy_um, z_um) for key in keys},
+        )
+        volumes = np.stack([images_iso[key] for key in keys])
+        print(
+            f"  no segmentation; resampled to {spacing_iso[0]:.4g} um isotropic from the "
+            f"acquired spacing (z {z_um:.4g} / xy {xy_um:.4g} um, {z_um / xy_um:.1f}x "
+            f"anisotropic): {stack.data.shape[1]} -> {volumes.shape[1]} slices.",
+            flush=True,
+        )
+        return volumes, None, (spacing_iso[2], spacing_iso[1], spacing_iso[0]), info, None
 
     masks, mask_paths, mask_spacing = loaded
     if len(mask_paths) == 1 and n_timepoints > 1:
@@ -488,12 +566,18 @@ def _prepare_geometry(
     if not config.make_isotropic:
         # Bring the masks down onto the image's own grid by nearest-neighbour index
         # mapping. Exact for a boolean mask and far cheaper than upsampling the image.
+        # Shares `match_mask_to_image_grid` rather than repeating the index arithmetic:
+        # this copy used the endpoint-anchored `linspace` mapping, which imposes a pitch
+        # of (M-1)/(N-1) instead of the true z_step/mask_spacing and drifts by about one
+        # image slice over a 54/250 pair.
         if masks.shape[1] != stack.data.shape[1]:
-            idx = np.clip(
-                np.round(np.linspace(0, masks.shape[1] - 1, stack.data.shape[1])).astype(int),
-                0, masks.shape[1] - 1,
-            )
-            masks = masks[:, idx]
+            from analysis.volumetric.segmentation import match_mask_to_image_grid
+
+            masks = np.stack([
+                match_mask_to_image_grid(
+                    m, stack.data.shape[1], z_um, mask_spacing)
+                for m in masks
+            ])
         if masks.shape[0] == 1 and n_timepoints > 1:
             masks = np.repeat(masks, n_timepoints, axis=0)
         return stack.data, masks, (z_um, xy_um, xy_um), {"isotropic": "skipped"}, mask_paths
@@ -523,12 +607,23 @@ def _prepare_geometry(
     # puts them all on the mask's grid, so calling it per timepoint resampled the same
     # union mask identically T times (15x on this dataset, a 250^3 nearest-neighbour pass
     # each) and threw away all but the last. The results are unchanged.
+    # A mask with the image's own shape sits on the image's own grid, so its spacing IS
+    # the image spacing -- which is anisotropic. `mask_spacing_um` is a single scalar
+    # meaning "isotropic at this spacing" and cannot express that: passing the z step
+    # relabels xy as the z step (inflating every in-plane length by z/xy), and passing 0
+    # relabels z as the xy step (shrinking the analysed depth). Same shape means same
+    # grid, so neither guess is needed.
+    if masks.shape[1:] == stack.data.shape[1:]:
+        mask_spacing_xyz = (xy_um, xy_um, z_um)
+    else:
+        mask_spacing_xyz = (mask_spacing, mask_spacing, mask_spacing)
+
     keys = [f"t{t}" for t in range(n_timepoints)]
     images_iso, union_iso, spacing_iso, info = prepare_volume(
         images={key: stack.data[t] for t, key in enumerate(keys)},
         image_spacings={key: (xy_um, xy_um, z_um) for key in keys},
         mask=union_mask,
-        mask_spacing=(mask_spacing, mask_spacing, mask_spacing),
+        mask_spacing=mask_spacing_xyz,
         crop_padding=config.crop_padding_vox,
         crop_to_mask=getattr(config, "crop_to_mask", False),
     )
@@ -555,7 +650,7 @@ def _prepare_geometry(
         import SimpleITK as sitk
 
         target = (spacing_iso[0], spacing_iso[1], spacing_iso[2])
-        source = (mask_spacing, mask_spacing, mask_spacing)
+        source = mask_spacing_xyz      # same grid rule as the union above
         reference_shape = union_iso.shape
         # Where that reference grid starts, in physical coordinates. Zero unless the
         # volume was cropped, in which case the crop's corner -- the resampler works in
@@ -635,6 +730,15 @@ def run_volumetric_analysis(
         resample_info=info,
         frame_indices=frame_indices,
     )
+    # Keep ONE analysed timepoint for the fingerprint card, so the picture shows exactly
+    # the voxels the metrics came from -- after the z/t range and after resampling.
+    # Guarded on the setting because it holds a whole volume alive (~47 MB on the Jurkat
+    # grid) for the life of the run, which a large batch should not pay for unasked.
+    if getattr(vcfg, "write_fingerprint", False) and frame_indices:
+        representative = frame_indices[len(frame_indices) // 2]
+        detail.representative_frame = int(representative)
+        detail.analysed_volume = volumes[representative]
+        detail.analysed_mask = None if masks is None else masks[representative]
     results = ChannelResults(filepath=filepath, channel=channel)
     results.z_range_flag = 1 if (stack.z_range or stack.t_range) else 0
     # Acquired voxels, not the resampled/cropped ones -- see _dim_flag.
@@ -661,20 +765,52 @@ def run_volumetric_analysis(
         # segmentation, which merely leaves them empty.
         _check_mesh_aggregation(getattr(vcfg, "mesh_aggregation", "largest"))
 
-        # Meshing describes the segmented object, so it needs a segmentation: a mesh
-        # of an intensity threshold would not be the nucleus. Reported, not raised,
-        # so one misconfigured file does not abort a batch.
+        # Without a segmentation, mesh the binarized volume instead of skipping. The
+        # binarization branch already computes exactly this surface -- `_frame_binary`
+        # is the same rule the optional families use -- so refusing to mesh it withheld
+        # a result the pipeline was one call away from producing. A threshold is a
+        # cruder boundary than a curated segmentation, so say which one was used: the
+        # mesh metrics mean subtly different things and the row does not otherwise
+        # record it. Reported, not raised, so one file does not abort a batch.
+        mesh_source = masks
         if masks is None:
-            print(
-                "Meshing is enabled but no segmentation resolved; skipping the mesh.",
-                flush=True,
-            )
-        else:
+            mesh_source = np.stack([
+                _frame_binary(volumes, None, idx, vcfg) for idx in range(volumes.shape[0])
+            ])
+            if not mesh_source.any():
+                print(
+                    "Meshing is enabled but the binarized volume is empty at every "
+                    "timepoint; skipping the mesh. Check Threshold Offset.",
+                    flush=True,
+                )
+                mesh_source = None
+            else:
+                print(
+                    "  meshing the BINARIZED volume (no segmentation supplied). The "
+                    "surface follows the intensity threshold, not a curated boundary, "
+                    "so Mesh Volume, Sphericity and curvature describe the thresholded "
+                    "object. Supply a segmentation for a boundary you control.",
+                    flush=True,
+                )
+        if mesh_source is not None:
             try:
                 detail.meshes = mesh_series(
-                    masks, spacing_zyx, frame_indices, vcfg
+                    mesh_source, spacing_zyx, frame_indices, vcfg
                 )
                 results.mesh = summarise_meshes(detail.meshes)
+                # An open surface makes mesh volume, sphericity and the sign of every
+                # curvature unreliable, and `mesh_has_holes` was computed but never
+                # printed or written anywhere the pipeline looks. Say it out loud and
+                # raise flag digit 7, so the row carries the caveat its numbers need.
+                open_meshes = [m for m in detail.meshes if m.geometry.has_holes]
+                if open_meshes:
+                    results.mesh_open_surface_flag = 1
+                    print(
+                        f"  WARNING: {len(open_meshes)} of {len(detail.meshes)} mesh(es) "
+                        f"have an open boundary (flag 7). Mesh Volume, Sphericity and "
+                        f"the curvature signs are unreliable for this row.",
+                        flush=True,
+                    )
                 if vcfg.mesh_export_obj:
                     _export_meshes(filepath, detail.meshes)
             except MeshingError as exc:
@@ -687,6 +823,27 @@ def run_volumetric_analysis(
         # measurement rather than a misconfiguration.
         if masks is None:
             print("Packing topology needs a segmentation; skipping.", flush=True)
+        elif _anisotropy_ratio(spacing_zyx) > _ISOTROPY_TOLERANCE:
+            # Not merely degraded -- undefined. Contact is counted in VOXEL FACES and
+            # bridged by a voxel dilation, so on an anisotropic grid one z-face spans a
+            # different physical area from one xy-face and the same physical interface
+            # passes or fails min_contact_voxels on its orientation alone. Unlike
+            # Anisotropy (fixed by measuring in physical coordinates) there is no
+            # rescaling that repairs this: a single voxel distance cannot mean one
+            # physical distance on a non-cubic grid.
+            #
+            # Left EMPTY rather than reported, so the columns never reach the CSV or the
+            # barcode. A printed caveat beside a plausible number is not enough: the
+            # barcode is a picture, and a grid-dependent value in it is indistinguishable
+            # from a real one.
+            print(
+                f"  packing topology is not defined on a "
+                f"{_anisotropy_ratio(spacing_zyx):.1f}x anisotropic grid (contact is "
+                f"counted in voxel faces, so it depends on the grid rather than the "
+                f"sample); the family is left empty. Enable Resample to Isotropic "
+                f"Voxels to measure it.",
+                flush=True,
+            )
         elif masks.dtype == bool or int(np.count_nonzero(np.unique(masks))) < 2:
             print(
                 "Packing topology needs an integer label volume with more than one "
@@ -697,7 +854,8 @@ def run_volumetric_analysis(
         else:
             per_frame, frame_details = [], []
             for frame_idx in frame_indices:
-                frame_result, frame_detail = packing_topology(masks[frame_idx], vcfg)
+                frame_result, frame_detail = packing_topology(
+                    masks[frame_idx], vcfg, spacing_zyx)
                 per_frame.append(frame_result)
                 frame_details.append(frame_detail)
             results.packing = summarise_packing(frame_details, per_frame)
@@ -732,6 +890,36 @@ def run_volumetric_analysis(
             masks,
         )
 
+    # Per-object rows, for a barcode whose rows are objects rather than fields. MUST run
+    # after the branches above: it joins values the packing and in-mask families write
+    # onto `detail`, and placed before them it silently produced rows whose joined
+    # columns were all NaN while the volumes looked perfectly fine.
+    if masks is not None and frame_indices:
+        from analysis.volumetric.objects import extract_objects
+
+        representative = frame_indices[len(frame_indices) // 2]
+        labels = masks[representative]
+        if labels.dtype != bool:
+            object_meshes = {}
+            if getattr(vcfg, "object_mesh", False):
+                from analysis.volumetric.object_mesh import mesh_objects
+
+                object_meshes, mesh_detail = mesh_objects(
+                    labels, spacing_zyx, vcfg,
+                    min_voxels=getattr(vcfg, "object_mesh_min_voxels", 64),
+                    maxrad=getattr(vcfg, "object_mesh_maxrad", 0.1),
+                    limit=getattr(vcfg, "object_mesh_limit", 0),
+                    frame_index=int(representative),
+                )
+                print(f"  {mesh_detail.describe()}", flush=True)
+
+            detail.object_rows = extract_objects(
+                labels, spacing_zyx, detail,
+                filepath=filepath,
+                fov=os.path.splitext(os.path.basename(filepath))[0],
+                meshes=object_meshes,
+            )
+
     return results, detail
 
 
@@ -750,7 +938,19 @@ def run_volumetric_timelapse(
     warn_if_channels_dropped(config)
 
     vcfg = config.volumetric
-    groups, unmatched = group_timelapse(filepaths, vcfg.timelapse_regex)
+    # Grouping sits outside the per-series try below, so its ValueError (duplicate frame
+    # numbers, and now a gap) aborted the entire batch rather than the one folder that
+    # caused it -- a 40-dataset run lost to one stray file. Report and return instead:
+    # the failure is a property of the file list, so there are no other series to rescue,
+    # but the caller's batch loop survives.
+    try:
+        groups, unmatched = group_timelapse(filepaths, vcfg.timelapse_regex)
+    except ValueError as exc:
+        print(f"Time-lapse grouping failed: {exc}", flush=True)
+        with open(fail_file_loc, "a", encoding="utf-8") as log_file:
+            log_file.write(traceback.format_exc())
+            log_file.write(f"Time-lapse grouping, Exception: {exc}\n")
+        return []
 
     if unmatched:
         print(
@@ -826,4 +1026,32 @@ def run_volumetric_pipeline(
         raise
 
     print(f"Volumetric: {detail.shape_zyx} @ {tuple(round(s, 4) for s in detail.spacing_zyx_um)} um")
+
+    # Hand the object rows to the caller on the results object. `save_analysis_results`
+    # pools them across files; nothing in the CSV path reads this attribute.
+    results.object_rows = list(getattr(detail, "object_rows", []) or [])
+    if results.object_rows:
+        print(f"  {len(results.object_rows)} object row(s)", flush=True)
+
+    if getattr(config.volumetric, "write_fingerprint", False):
+        try:
+            from visualization.fingerprint import build_fingerprint
+
+            stem = os.path.splitext(os.path.basename(filepath))[0]
+            frame = detail.representative_frame
+            written = build_fingerprint(
+                detail.analysed_volume, detail.analysed_mask, detail.spacing_zyx_um,
+                results, detail, config.volumetric.mode,
+                title=f"{stem}  —  {config.volumetric.mode.key}"
+                      + (f", timepoint {frame}" if frame is not None else ""),
+                figpath=os.path.join(os.path.dirname(filepath), f"{stem} Fingerprint.png"),
+                dpi=getattr(config.volumetric, "fingerprint_dpi", 110),
+            )
+            print(f"  fingerprint: {os.path.basename(written)}", flush=True)
+        except Exception as exc:
+            # A figure must never cost a run its metrics; the CSV is already written.
+            with open(fail_file_loc, "a", encoding="utf-8") as log_file:
+                log_file.write(f"File: {filepath}, Module: Fingerprint, Exception: {exc}\n")
+            print(f"  fingerprint skipped: {exc}", flush=True)
+
     return [results], count

@@ -15,34 +15,125 @@ from utils import groupAvg, find_analysis_frames
 def os_right_click(parent):
     return "<Button-2>" if platform.system() == "Darwin" else "<Button-3>"
 
-def create_popup(parent, description, row, title_label):
-    """Helper to create a popup window describing the feature and place the icon."""
-    info_icon = tk.Label(parent, text="ℹ️", font=("Arial", 12), bg=parent.winfo_toplevel().cget("bg"), fg="blue", relief="flat", borderwidth=0)
-    info_icon.grid(row=row, column=0, sticky="w", padx=(title_label.winfo_reqwidth() + 30, 0))
+# At most one help popup exists at a time, tracked here rather than per-icon.
+#
+# Each <Enter> used to build a popup and bind <Leave> to a closure over *that* popup.
+# Any <Enter> that did not get a matching <Leave> therefore orphaned its label: the next
+# <Leave> destroyed only the newest one and the earlier boxes stayed on screen forever,
+# with nothing else able to dismiss them. Tk skips the <Leave> whenever the pointer
+# leaves by some route other than crossing the icon's edge -- switching tabs, scrolling
+# the pane out from under the cursor, or moving fast enough to coalesce the motion
+# events -- which is exactly when the strays appeared.
+_active_popup = {"widget": None}
 
-    def show_popup(event):
-        # Create popup
-        popup = tk.Label(parent, text=description, bg="#202020", fg="white", relief="flat", borderwidth=4, wraplength=600)
+
+def _dismiss_popup(event=None):
+    popup = _active_popup["widget"]
+    _active_popup["widget"] = None
+    if popup is not None:
+        try:
+            popup.destroy()
+        except tk.TclError:
+            pass  # its parent tab was already torn down
+
+
+def _bind_popup_dismissal(widget):
+    """Dismiss on click or scroll anywhere in the window, once per toplevel.
+
+    A toplevel is in every descendant's bindtags, so binding here catches clicks and
+    wheel events on any child. add='+' so existing handlers on the window still run.
+    """
+    top = widget.winfo_toplevel()
+    if getattr(top, "_barcode_popup_dismiss_bound", False):
+        return
+    top._barcode_popup_dismiss_bound = True
+    for sequence in (
+        "<Button-1>", "<Button-3>", "<MouseWheel>", "<Button-4>", "<Button-5>",
+        # Switching tabs only *unmaps* the old frame, so neither <Leave> nor <Destroy>
+        # fires and the popup sits on the hidden tab waiting to reappear with it.
+        "<<NotebookTabChanged>>",
+    ):
+        top.bind(sequence, _dismiss_popup, add="+")
+
+
+def create_popup(parent, description, row, title_label, indent=0):
+    """Helper to create a popup window describing the feature and place the icon.
+
+    ``indent`` shifts the icon right by the same amount the caption was indented. The
+    icon is positioned from the left edge of the column, not from the label, so a nested
+    control whose caption moved right would otherwise have its icon land on top of it.
+    """
+    info_icon = tk.Label(parent, text="ℹ️", font=("Arial", 12), bg=parent.winfo_toplevel().cget("bg"), fg="blue", relief="flat", borderwidth=0)
+    info_icon.grid(row=row, column=0, sticky="w", padx=(title_label.winfo_reqwidth() + 30 + indent, 0))
+
+    def show_popup(event=None):
+        _dismiss_popup()  # never stack a second box on top of an existing one
+        popup = tk.Label(parent, text=description, bg="#202020", fg="white", relief="flat", borderwidth=4, wraplength=600, justify="left")
         popup.place(x=info_icon.winfo_rootx() - parent.winfo_rootx() + info_icon.winfo_width() + 10, y=info_icon.winfo_rooty() - parent.winfo_rooty() - 20)
         popup.tkraise()
-
-        def hide_popup(event):
-            popup.destroy()  # Destroy popup
-        info_icon.bind("<Leave>", hide_popup)
+        _active_popup["widget"] = popup
 
     info_icon.bind("<Enter>", show_popup)
+    info_icon.bind("<Leave>", _dismiss_popup)
+    # A popup outlives its icon if the tab is destroyed mid-hover.
+    info_icon.bind("<Destroy>", _dismiss_popup)
+    _bind_popup_dismissal(parent)
 
-def create_option_section(parent, row, var, title, description):
-    """Helper to create option sections with a checkbox, description, and a popup icon."""
-    tk.Checkbutton(parent, variable=var).grid(row=row, column=0, sticky="w", padx=5)
+def volumetric_submode_var(config):
+    """How a z-stack is measured: "xyzt" (one 3D object) or "xyz" (2D slices in depth).
+
+    The Execution tab owns a single Volumetric on/off checkbox, so it can only say xyt vs
+    "not xyt"; which of the two volumetric modes is meant lives on the Volumetric tab.
+    That choice has to survive unticking the box and ticking it again, and analysis_mode
+    cannot hold it (it is "xyt" while the box is off), so it is kept here and shared
+    between the two tabs by hanging it off the config wrapper they both already receive.
+
+    Created on first use, so it does not matter which tab is built first.
+    """
+    existing = getattr(config, "_volumetric_submode_var", None)
+    if existing is None:
+        current = config.volumetric.analysis_mode.get()
+        existing = tk.StringVar(value=current if current in ("xyz", "xyzt") else "xyzt")
+        config._volumetric_submode_var = existing
+    return existing
+
+
+def label_preview_axis(config, frame_number_label):
+    """Keep the preview slider's caption honest about which axis it steps along.
+
+    The sample stack is indexed on axis 0, which is time only in xyt. In xyz and xyzt
+    that axis is depth (or depth and time flattened together), so "Preview Frame Number"
+    named the wrong thing for exactly the data the volumetric modes exist to handle --
+    and a z index that calls itself a frame is how a z-stack gets mistaken for a movie in
+    the first place. Re-runs whenever the mode changes.
+    """
+    def _apply(*_args):
+        volumetric = config.volumetric.analysis_mode.get() != "xyt"
+        frame_number_label.config(
+            text="Preview Z-Slice Number:" if volumetric else "Preview Frame Number:")
+
+    config.volumetric.analysis_mode.trace_add("write", _apply)
+    _apply()
+
+
+def create_option_section(parent, row, var, title, description, indent=0):
+    """Helper to create option sections with a checkbox, description, and a popup icon.
+
+    ``indent`` (pixels) nests the row under the option above it, for a setting that only
+    means anything when its parent is on -- so a parameter cannot be mistaken for another
+    independent choice.
+    """
+    checkbox = tk.Checkbutton(parent, variable=var)
+    checkbox.grid(row=row, column=0, sticky="w", padx=(5 + indent, 0))
 
     normal = ("TkDefaultFont", 13)
 
     title_label = tk.Label(parent, text=title, font=normal)
-    title_label.grid(row=row, column=0, sticky="w", padx=(25, 5))
+    title_label.grid(row=row, column=0, sticky="w", padx=(25 + indent, 5))
 
     # Call the popup creation function to create and place the info icon
-    create_popup(parent, description, row, title_label)
+    create_popup(parent, description, row, title_label, indent=indent)
+    return checkbox, title_label
 
 def menu_popup(menu: tk.Menu, event):
     try:

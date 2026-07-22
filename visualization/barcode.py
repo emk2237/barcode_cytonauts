@@ -46,13 +46,32 @@ def generate_comparison_barcodes(results_list: List[List[ChannelResults]], figpa
         if unit == Units.NONE:
             return header
         return f"{header}\n({unit})"
+    # Mode and family membership are decided ONCE, from the rows themselves, and then used
+    # for every call below. Two bugs lived here:
+    #
+    #  * `include_mesh` was threaded into the limits pass but not into the render pass, so
+    #    `num_metrics`/`norms`/`headers` described 37 columns while `filtered_data` held
+    #    25, and the render loop indexed past the end of its own array.
+    #  * only the mesh family was considered at all, and no mode -- so the other seven
+    #    optional families were dropped from the picture and every volumetric comparison
+    #    was labelled with 2D area names. `generate_combined_barcode` was rewritten to
+    #    detect families from the results; this is the same detection.
+    from core.results import OPTIONAL_FAMILIES
+
+    flat = [r for rs in results_list for r in rs]
+    families = {
+        f.switch: any(
+            getattr(r, f.attribute, None) is not None
+            and getattr(r, f.attribute).is_populated() for r in flat)
+        for f in OPTIONAL_FAMILIES
+    }
+    modes = {getattr(r, "source_mode", None) for r in flat}
+    mode = modes.pop() if len(modes) == 1 else None
+    layout = dict(just_metrics=True, mode=mode, **families)
+
     limits_list = []
-    include_mesh = any(
-        getattr(r, "mesh", None) is not None and r.mesh.is_populated()
-        for rs in results_list for r in rs
-    )
     for results in results_list:
-        data_arrays = [result.to_array(just_metrics=True, include_mesh=include_mesh) for result in results]
+        data_arrays = [result.to_array(**layout) for result in results]
 
         if not data_arrays:
             return
@@ -63,9 +82,9 @@ def generate_comparison_barcodes(results_list: List[List[ChannelResults]], figpa
             else data_arrays[0].reshape(1, -1)
         )
 
-        headers = ChannelResults.get_headers(just_metrics=True, include_mesh=include_mesh)
-        metrics = ChannelResults.get_metrics(just_metrics=True, include_mesh=include_mesh)
-        units = results[0].get_units(just_metrics=True, include_mesh=include_mesh)
+        headers = ChannelResults.get_headers(**layout)
+        metrics = ChannelResults.get_metrics(**layout)
+        units = results[0].get_units(**layout)
         num_metrics = len(metrics)
 
         limits_list.append(get_data_limits(data, metrics, units))
@@ -82,7 +101,8 @@ def generate_comparison_barcodes(results_list: List[List[ChannelResults]], figpa
         unique_channels = np.unique([result.channel for result in results])
         unique_channels = unique_channels[~np.isnan(unique_channels)]
         channels = np.array([result.channel for result in results])
-        data_arrays = [result.to_array(just_metrics=True) for result in results]
+        # Same layout as the limits pass above -- see the comment there.
+        data_arrays = [result.to_array(**layout) for result in results]
         data = (np.vstack(data_arrays) if len(data_arrays) > 1
             else data_arrays[0].reshape(1, -1))
         
@@ -163,6 +183,8 @@ def generate_combined_barcode(
     physical_units: bool = False,
     metrics_to_visualize: List[bool] = None,
     mode=None,
+    results_cls=None,
+    max_height_inches: float = None,
 ) -> None:
     """
     Generate barcode visualization from structured ChannelResults.
@@ -172,9 +194,18 @@ def generate_combined_barcode(
         figpath: Base path for output figures (without extension)
         sort_metric: Optional metric name to sort results by
         separate_channels: If True, create separate figures per channel
+        results_cls: the class whose schema the rows follow. Defaults to
+            ``ChannelResults``. Rows can also be ``ObjectResults`` -- one object per row
+            rather than one field -- which carries a different, smaller column set.
+            Parameterised rather than duplicating this function: the CSV and the barcode
+            have disagreed about which columns exist three times already, and a second
+            copy of the colour-limit and mask logic is how that keeps happening.
     """
     if not results:
         return
+
+    if results_cls is None:
+        results_cls = ChannelResults
 
     # Mesh columns are opt-in so the 2D barcode is unchanged; render them only when the
     # results actually carry mesh data. Mirrors the same detection in utils.writer.
@@ -188,10 +219,14 @@ def generate_combined_barcode(
         for f in OPTIONAL_FAMILIES
     }
 
-    n_metrics = len(ChannelResults.get_metrics(
+    n_metrics = len(results_cls.get_metrics(
         just_metrics=True, mode=mode, **family_switches))
 
-    if metrics_to_visualize is None:
+    # An EMPTY mask means "nothing was selected", which is the dataclass default for
+    # AggregationConfig.metrics_list and what a YAML that never set it loads as. It is not
+    # None, so it used to fall into the length check below and raise -- turning "the
+    # caller expressed no preference" into a hard failure. Show everything, as for None.
+    if not metrics_to_visualize:
         metrics_to_visualize = [True] * n_metrics
     elif len(metrics_to_visualize) != n_metrics:
         # itertools.compress stops at the shorter sequence, so a mask built against a
@@ -232,8 +267,8 @@ def generate_combined_barcode(
         metrics = list(compress(ChannelResults.get_physical_metrics(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
         units = list(compress(results[0].get_physical_units(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
     else:
-        headers = list(compress(ChannelResults.get_headers(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
-        metrics = list(compress(ChannelResults.get_metrics(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
+        headers = list(compress(results_cls.get_headers(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
+        metrics = list(compress(results_cls.get_metrics(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
         units = list(compress(results[0].get_units(just_metrics=True, mode=mode, **family_switches), metrics_to_visualize))
     num_metrics = len(metrics)
 
@@ -267,7 +302,24 @@ def generate_combined_barcode(
 
         # Set up figure dimensions
         height = 9 * int(len(filtered_data) / 40) if len(filtered_data) > 40 else 9
-        fig = plt.figure(figsize=(num_metrics, height), dpi=300)
+        # Matplotlib refuses any axis over 2^16 pixels, and this grows the figure by 9
+        # inches per 40 rows at 300 dpi -- so ANY run of roughly 960 rows or more died
+        # with "Image size ... too large", whatever the rows were. Clamp the inches and
+        # let the rows compress instead; imshow already stretches them to fill the axes,
+        # so a tall barcode stays readable while an unwritten one helps nobody.
+        _dpi = 300
+        # Two separate ceilings. The hard one is matplotlib's; the soft one is what the
+        # caller can actually look at -- 4176 object rows at the growth rate above is a
+        # 50,000-pixel strip, which renders fine and cannot be read. Callers with many
+        # rows pass a smaller max_height_inches; the default is the hard limit, so
+        # existing barcodes are unchanged.
+        hard_limit = 65000 / _dpi
+        ceiling = min(hard_limit, max_height_inches or hard_limit)
+        if height > ceiling:
+            print(f"  barcode: {len(filtered_data)} rows compressed to fit "
+                  f"{ceiling:.0f} in ({ceiling * _dpi:.0f} px)", flush=True)
+            height = ceiling
+        fig = plt.figure(figsize=(num_metrics, height), dpi=_dpi)
 
         if height == 9:
             height_ratio = [5, 2]

@@ -107,6 +107,14 @@ class Metrics(Enum):
     CONTACT_NUMBER_SD = "Contact Number SD"
     HEXAGONAL_FRACTION = "Hexagonal Fraction"
 
+    # Per-OBJECT metrics, for barcodes whose rows are objects rather than fields. Named
+    # distinctly from their field-level aggregates on purpose: "Contact Number" is one
+    # object's neighbour count, "Mean Contact Number" is the field's average, and a
+    # column headed the same in both would make the two silently interchangeable.
+    OBJECT_VOLUME = "Object Volume"
+    OBJECT_DIAMETER = "Equivalent Diameter"
+    OBJECT_CONTACT_NUMBER = "Contact Number"
+
     # Identity of the object a row describes, when a supplied instance mask partitions
     # the field into several. Blank on aggregate rows. Present in the contract from the
     # start so per-object rows are later a behaviour change, not a schema change.
@@ -203,11 +211,22 @@ class Units(UnitsNum):
     """Enum for units corresponding to each metric."""
 
     NONE: str = ""
-    PERCENT_FOV: str = "% of FOV"
-    PERCENT_CHANGE: str = "Fractional Change"
+    # These three hold values in 0-1, NOT percentages, and the labels used to say "%".
+    # A void filling 94% of the field was drawn on the barcode as "0.94 % of FOV" -- two
+    # orders of magnitude out. The metrics themselves are reference-validated and are NOT
+    # rescaled to match the old wording; the wording is corrected to match the data.
+    # Named FRACTION_*, not PERCENT_*, so the next person writing a label reads the unit
+    # off the name and gets it right.
+    FRACTION_FOV: str = "fraction of FOV"
+    # final / initial, so 1.0 means NO CHANGE. "Fractional Change" conventionally means
+    # (final - initial) / initial, where 0 means no change -- so the old label was wrong
+    # about the magnitude AND the zero point. See analysis/binarization.py: the value is
+    # `mean(final window) / initial`. The difference-style Change metrics (Speed,
+    # Kurtosis, Skewness) are computed as `final - initial` and keep their own units.
+    RATIO_TO_INITIAL: str = "ratio to initial"
     SPEED: str = "μm/s"
     DIRECTION: str = "rads"
-    PERCENT_FRAMES: str = "% of Frames"
+    FRACTION_FRAMES: str = "fraction of frames"
     LENGTH: str = "μm"
     AREA: str = "μm^2"
     VOLUME: str = "μm^3"
@@ -243,8 +262,23 @@ def get_data_limits(
 
     limits = []
 
+    def _all_nan(_data: np.ndarray) -> bool:
+        """True when a column holds no finite value at all.
+
+        A family is emitted whenever ANY of its values is finite, but the colour scale is
+        built per COLUMN -- so meshing with `mesh_curvature` off emits the three curvature
+        columns entirely NaN. `nanmin`/`nanmax` then return NaN, the `_limits[0] ==
+        _limits[1]` repair below never fires (NaN != NaN), and `Normalize(vmin=nan,
+        vmax=nan)` reaches the colorbar. That renders as a garbage column with a
+        meaningless scale, and because `save_analysis_results` wraps barcode generation in
+        a bare except, a hard failure there is swallowed into the fail log.
+        """
+        return not np.any(np.isfinite(np.asarray(_data, dtype=float)))
+
     def dynamic_limits(_data: np.ndarray, threshold: float) -> List[float]:
         """Calculate dynamic limits based on the data and a threshold."""
+        if _all_nan(_data):
+            return [0.0, 1.0]
         _limits = [np.nanmin(_data), np.nanmax(_data)]
         if threshold < _limits[0]:
             _limits[0] = threshold
@@ -263,14 +297,14 @@ def get_data_limits(
 
     # Assign limits based on metrics and units
     for i, (metric, unit) in enumerate(zip(metrics, units)):
-        if unit == Units.PERCENT_FRAMES or unit == Units.PERCENT_FOV:
+        if unit == Units.FRACTION_FRAMES or unit == Units.FRACTION_FOV:
             limits.append(binarized_static_limits)
         elif unit == Units.DIRECTION:
             if metric == Metrics.MEAN_SIGMA_THETA:
                 limits.append(direction_spread_static_limit)
             else:
                 limits.append(direction_static_limits)
-        elif unit == Units.PERCENT_CHANGE:
+        elif unit == Units.RATIO_TO_INITIAL:
             limits.append(dynamic_limits(data[:, i], 1))
         elif unit in [Units.SPEED, Units.LENGTH, Units.AREA, Units.VOLUME,
                       Units.CURVATURE, Units.RATE, Units.INTENSITY,
@@ -282,11 +316,14 @@ def get_data_limits(
                 # same reason -- compaction is negative -- and scaling it about 0 keeps
                 # the barcode identical to when these columns carried a blank unit.
                 limits.append(dynamic_limits(data[:, i], 0))
+            elif _all_nan(data[:, i]):
+                limits.append([0.0, 1.0])
             else:
                 limits.append([0, np.nanmax(data[:, i])])
         elif unit == Units.NONE:
             if metric == Metrics.ISLAND_ANISOTROPY:
-                limits.append([1, np.nanmax(data[:, i])])
+                limits.append([1.0, 2.0] if _all_nan(data[:, i])
+                              else [1, np.nanmax(data[:, i])])
             else:
                 limits.append(dynamic_limits(data[:, i], 0))
         else:

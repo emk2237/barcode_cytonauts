@@ -1,6 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, filedialog
-from utils.gui import create_option_section, create_popup
+from utils.gui import create_option_section, create_popup, volumetric_submode_var
 
 # from core import BarcodeConfig, InputConfig
 from gui.config import BarcodeConfigGUI, InputConfigGUI
@@ -57,35 +57,61 @@ def create_execution_frame(parent, config: BarcodeConfigGUI, input_config: Input
     )
     row_idx += 1
 
-    mode_label = tk.Label(frame, text="Mode")
-    mode_label.grid(row=row_idx, column=0, sticky="w", padx=5, pady=5)
-    mode_menu = ttk.Combobox(
-        frame,
-        textvariable=cvol.analysis_mode,
-        values=list(MODES),
-        width=8,
-        state="readonly",
-    )
-    mode_menu.grid(row=row_idx, column=1, sticky="w", padx=5, pady=5)
+    # One checkbox, not a three-way dropdown. "xyt / xyz / xyzt" named the axes rather
+    # than the question, and the real question here is binary: is the third axis of this
+    # file depth, or time? Which of the two volumetric modes is meant -- one 3D object,
+    # or a stack of 2D slices -- is a z-stack question, so it lives on the Volumetric tab
+    # next to everything else about z. analysis_mode still holds the bare key that
+    # core/modes.py, the YAML and the CLI expect; this is purely how it is presented.
+    submode = volumetric_submode_var(config)
 
-    mode_description = tk.Label(frame, text="", wraplength=520, justify="left", fg="#555555")
-    mode_description.grid(row=row_idx + 1, column=0, columnspan=3, sticky="w", padx=(25, 5))
+    volumetric_on = tk.BooleanVar(value=cvol.analysis_mode.get() != "xyt")
 
-    def describe_mode(*_args):
-        mode = MODES.get(cvol.analysis_mode.get())
-        mode_description.config(text=mode.description if mode else "")
-
-    cvol.analysis_mode.trace_add("write", describe_mode)
-    describe_mode()
+    tk.Checkbutton(frame, variable=volumetric_on).grid(row=row_idx, column=0, sticky="w", padx=5)
+    volumetric_caption = tk.Label(frame, text="Volumetric (3D) Analysis", font=("TkDefaultFont", 13))
+    volumetric_caption.grid(row=row_idx, column=0, sticky="w", padx=(25, 5))
+    # Everything this control needs to say lives in the popup, not on the page. The
+    # wording states only what the switch itself decides -- which axis is which -- and
+    # deliberately does NOT list metrics: meshing needs its own checkbox AND a
+    # segmentation, curvature rides on the mesh, and 3D flow needs the flow branch and
+    # more than one timepoint, so naming them here would promise output the run may not
+    # produce. It also says nothing about "single vs time series", which is not a choice:
+    # per-timepoint FILES are grouped by "Group Files Into Time Series", while a single
+    # 4D file already carries its timepoints and needs no setting at all.
     create_popup(
         frame,
-        "xyt analyses planar images over time (the original BARCODE behaviour). "
-        "xyz analyses each z-slice as a 2D image with depth as the progression axis. "
-        "xyzt analyses whole volumes over time. Each mode writes only the metrics it "
-        "supports, so the columns differ between modes.",
-        row_idx, mode_label,
+        (chr(10) * 2).join([
+            "Which axis is the third one. Tick this when it is DEPTH (a z-stack); "
+            "leave it unticked when it is TIME (an ordinary 2D movie).",
+            "Unticked is the original BARCODE behaviour and the reference-validated "
+            "path: each frame measured as a flat image, optical flow as a true velocity.",
+            "Ticked, the Volumetric tab decides how the stack is measured: as one 3D "
+            "object, or as separate 2D slices through depth.",
+            "A z-stack left unticked is silently analysed as a time series, which "
+            "reports flow between focal planes as though it were motion.",
+        ]),
+        row_idx, volumetric_caption,
     )
-    row_idx += 2
+    row_idx += 1
+
+    def describe_mode(*_args):
+        # Keep the checkbox honest when the key is set from elsewhere (loading a YAML).
+        should_be_on = cvol.analysis_mode.get() != "xyt"
+        if volumetric_on.get() != should_be_on:
+            volumetric_on.set(should_be_on)
+
+    def _sync_from_widgets(*_args):
+        """Checkbox + the Volumetric tab's sub-choice -> the one key everything reads."""
+        wanted = submode.get() if volumetric_on.get() else "xyt"
+        if cvol.analysis_mode.get() != wanted:
+            cvol.analysis_mode.set(wanted)
+        describe_mode()
+
+    volumetric_on.trace_add("write", _sync_from_widgets)
+    submode.trace_add("write", _sync_from_widgets)
+    cvol.analysis_mode.trace_add("write", describe_mode)
+    describe_mode()
+    row_idx += 1
 
     tk.Label(frame, text="Select Data", font=header).grid(
         row=row_idx, column=0, columnspan=3, sticky="w", padx=(5, 5), pady=(10, 5)

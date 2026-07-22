@@ -19,7 +19,7 @@ from analysis.volumetric.mesh import (
     largest_component,
     mesh_geometry,
     mesh_has_holes,
-    mesh_nucleus,
+    mesh_object,
     mip_axis_lengths,
     mesh_series,
     mesh_volume,
@@ -179,7 +179,7 @@ def test_sphere_aspect_ratio_shows_the_known_face_centroid_offset():
     ``aspect_ratio``. Pinned so the offset stays a documented property rather than
     drifting silently if the height definition ever changes.
     """
-    g = mesh_nucleus(_ball(shape=(60, 60, 60), radius=22.0), (0.1, 0.1, 0.1)).geometry
+    g = mesh_object(_ball(shape=(60, 60, 60), radius=22.0), (0.1, 0.1, 0.1)).geometry
 
     assert g.mip_major_um == pytest.approx(g.mip_minor_um, rel=0.02)   # round in xy
     assert g.mip_major_um == pytest.approx(2 * 22.0 * 0.1, rel=0.02)   # true diameter
@@ -193,7 +193,7 @@ def test_oblate_object_reports_a_high_aspect_ratio():
     zz, yy, xx = np.indices((40, 80, 80))
     flat = (((zz - 19.5) / 8.0) ** 2 + ((yy - 39.5) / 30.0) ** 2
             + ((xx - 39.5) / 30.0) ** 2) <= 1.0
-    g = mesh_nucleus(flat, (0.1, 0.1, 0.1)).geometry
+    g = mesh_object(flat, (0.1, 0.1, 0.1)).geometry
     assert g.aspect_ratio > 3.0
 
 
@@ -251,7 +251,7 @@ def test_degenerate_inputs_do_not_raise():
 
 @needs_iso2mesh
 def test_sphere_is_almost_perfectly_solid():
-    mesh = mesh_nucleus(_ball(shape=(60, 60, 60), radius=22.0), (0.1, 0.1, 0.1))
+    mesh = mesh_object(_ball(shape=(60, 60, 60), radius=22.0), (0.1, 0.1, 0.1))
     g = mesh.geometry
     assert 0.97 < g.solidity <= 1.0
     assert 0.97 < g.mesh_solidity <= 1.0
@@ -262,7 +262,7 @@ def test_sphere_is_almost_perfectly_solid():
 @needs_iso2mesh
 def test_solidity_can_be_skipped():
     """The voxel hull is the one costly extra, so it must be optional."""
-    mesh = mesh_nucleus(_ball(), (0.1, 0.1, 0.1), solidity=False)
+    mesh = mesh_object(_ball(), (0.1, 0.1, 0.1), solidity=False)
     assert np.isnan(mesh.geometry.solidity)
     assert np.isfinite(mesh.geometry.mesh_solidity)   # geometric hull is free
 
@@ -302,7 +302,7 @@ def test_backend_reports_a_persistent_failure_as_meshing_error():
 @needs_iso2mesh
 def test_sphere_mesh_recovers_analytic_geometry():
     radius_vox, spacing = 16.0, 0.1
-    mesh = mesh_nucleus(_ball(radius=radius_vox), (spacing, spacing, spacing))
+    mesh = mesh_object(_ball(radius=radius_vox), (spacing, spacing, spacing))
     geometry = mesh.geometry
 
     radius_um = radius_vox * spacing
@@ -328,8 +328,8 @@ def test_sphere_mesh_recovers_analytic_geometry():
 def test_smoothing_iterations_shrink_the_surface():
     """HC smoothing pulls the surface in; zero iterations must leave it alone."""
     mask = _ball()
-    rough = mesh_nucleus(mask, (0.1, 0.1, 0.1), smoothing_iterations=0)
-    smooth = mesh_nucleus(mask, (0.1, 0.1, 0.1), smoothing_iterations=10)
+    rough = mesh_object(mask, (0.1, 0.1, 0.1), smoothing_iterations=0)
+    smooth = mesh_object(mask, (0.1, 0.1, 0.1), smoothing_iterations=10)
     assert smooth.geometry.surface_area_um2 < rough.geometry.surface_area_um2
 
 
@@ -377,15 +377,15 @@ def mesh_module_generate_unsmoothed(mask):
 @needs_iso2mesh
 def test_matlab_compat_changes_the_decimation_ratio():
     mask = _ball()
-    default = mesh_nucleus(mask, (0.1, 0.1, 0.1))
-    compat = mesh_nucleus(mask, (0.1, 0.1, 0.1), matlab_compat=True)
+    default = mesh_object(mask, (0.1, 0.1, 0.1))
+    compat = mesh_object(mask, (0.1, 0.1, 0.1), matlab_compat=True)
     assert default.geometry.n_faces != compat.geometry.n_faces
 
 
 @needs_iso2mesh
 def test_anisotropic_spacing_is_refused():
     with pytest.raises(MeshingError, match="isotropic"):
-        mesh_nucleus(_ball(), (0.3, 0.065, 0.065))
+        mesh_object(_ball(), (0.3, 0.065, 0.065))
 
 
 @needs_iso2mesh
@@ -426,7 +426,7 @@ def test_mesh_series_can_skip_curvature():
 
 @needs_iso2mesh
 def test_write_obj_round_trips_counts_and_axis_order(tmp_path):
-    mesh = mesh_nucleus(_ball(), (0.1, 0.1, 0.1))
+    mesh = mesh_object(_ball(), (0.1, 0.1, 0.1))
     path = write_obj(str(tmp_path / "nucleus.obj"), mesh.vertices_um, mesh.faces)
 
     vertices, faces = [], []
@@ -441,3 +441,100 @@ def test_write_obj_round_trips_counts_and_axis_order(tmp_path):
     assert len(faces) == mesh.faces.shape[0]
     # OBJ is (x, y, z); the mesh is (z, y, x), so the columns are reversed.
     assert np.allclose(np.array(vertices), mesh.vertices_um[:, ::-1])
+
+
+# --------------------------------------------------------------------------- #
+# maxrad units
+# --------------------------------------------------------------------------- #
+def test_maxrad_in_voxels_is_passed_through_unchanged():
+    """The stored meaning, and the historical one: no conversion at all."""
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    assert resolve_maxrad(5.0, "voxels", 0.108333) == 5.0
+    assert resolve_maxrad(5.0, "", 0.5) == 5.0          # unset falls back to voxels
+
+
+def test_maxrad_in_microns_converts_with_the_voxel_size():
+    """The point of the option: one physical size across different acquisitions.
+
+    0.5 um is 5 voxels on a 0.1 um grid and 2 voxels on a 0.25 um grid, so stating it
+    in microns is what keeps the triangle bound physically comparable between datasets.
+    """
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    assert resolve_maxrad(0.5, "um", 0.1) == pytest.approx(5.0)
+    assert resolve_maxrad(0.5, "um", 0.25) == pytest.approx(2.0)
+    assert resolve_maxrad(0.5, "microns", 0.1) == pytest.approx(5.0)
+
+
+def test_maxrad_in_microns_without_a_voxel_size_raises():
+    """Silently treating microns as voxels would change the mesh by whatever the
+    voxel size happens to be -- refuse instead."""
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    with pytest.raises(MeshingError, match="cannot convert"):
+        resolve_maxrad(0.5, "um", 0.0)
+
+
+def test_unknown_maxrad_units_are_rejected():
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    with pytest.raises(MeshingError, match="Unknown maxrad units"):
+        resolve_maxrad(5.0, "nanometres", 0.1)
+
+
+def test_maxrad_from_config_reads_both_fields():
+    from types import SimpleNamespace
+
+    from analysis.volumetric.mesh import maxrad_from_config
+
+    assert maxrad_from_config(
+        SimpleNamespace(mesh_maxrad=2.0, mesh_maxrad_units="voxels"), 0.1) == 2.0
+    assert maxrad_from_config(
+        SimpleNamespace(mesh_maxrad=0.2, mesh_maxrad_units="um"), 0.1
+    ) == pytest.approx(2.0)
+    # A config predating the field must keep behaving as it always did.
+    assert maxrad_from_config(SimpleNamespace(mesh_maxrad=5.0), 0.1) == 5.0
+
+
+def test_relative_maxrad_scales_with_the_object():
+    """The point of "relative": a fixed fraction of each object's own radius.
+
+    A 4/3 pi r^3 ball of radius 20 has ~33500 voxels, so 0.1 relative is ~2 voxels; the
+    same setting on a radius-5 object is ~0.5. That is what keeps mesh accuracy constant
+    across a field whose objects differ in size, which neither voxels nor microns do.
+    """
+    from analysis.volumetric.mesh import equivalent_radius_voxels, resolve_maxrad
+
+    big = 4 / 3 * np.pi * 20 ** 3
+    small = 4 / 3 * np.pi * 5 ** 3
+    assert equivalent_radius_voxels(big) == pytest.approx(20, rel=1e-6)
+    assert resolve_maxrad(0.1, "relative", 0.1, big) == pytest.approx(2.0, rel=1e-6)
+    assert resolve_maxrad(0.1, "relative", 0.1, small) == pytest.approx(0.5, rel=1e-6)
+
+
+def test_relative_maxrad_has_a_floor():
+    """Below about a quarter voxel the mesher gains nothing and costs a great deal."""
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    assert resolve_maxrad(0.01, "relative", 0.1, 8.0) == 0.25
+
+
+def test_relative_maxrad_without_the_object_size_raises():
+    from analysis.volumetric.mesh import resolve_maxrad
+
+    with pytest.raises(MeshingError, match="needs the object's size"):
+        resolve_maxrad(0.1, "relative", 0.1)
+
+
+def test_coarse_maxrad_is_reported_not_swallowed():
+    """A too-coarse bound yields a closed, plausible mesh that is simply too small.
+
+    Nothing downstream fails, so if this is not said out loud it reaches a figure.
+    """
+    from analysis.volumetric.mesh import warn_if_maxrad_coarse
+
+    tiny = 4 / 3 * np.pi * 6 ** 3          # radius 6: maxrad 5 is 83% of it
+    assert "maxrad" in warn_if_maxrad_coarse(5.0, tiny)
+    big = 4 / 3 * np.pi * 65 ** 3          # radius 65: maxrad 5 is 8%, which is fine
+    assert warn_if_maxrad_coarse(5.0, big) is None

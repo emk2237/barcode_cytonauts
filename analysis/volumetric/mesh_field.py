@@ -1,6 +1,6 @@
 """Per-object meshing for a field of many objects.
 
-``mesh.py`` meshes *one* object: ``mesh_nucleus`` calls ``largest_component`` and throws
+``mesh.py`` meshes *one* object: ``mesh_object`` calls ``largest_component`` and throws
 the rest away. That is right for an isolated nucleus and wrong for a confluent field --
 an epithelium segmented by Cellpose is hundreds of touching cells, and collapsing it to
 the largest one discards the tissue.
@@ -55,6 +55,9 @@ import numpy as np
 from scipy import ndimage
 
 from analysis.volumetric.mesh import (
+    DEFAULT_ISOVALUE,
+    resolve_maxrad,
+    warn_if_maxrad_coarse,
     MeshGeometry,
     MeshingError,
     convex_hull_voxel_count,
@@ -93,6 +96,10 @@ class FieldMeshes:
     skipped_small: List[int] = field(default_factory=list)
     skipped_border: List[int] = field(default_factory=list)
     failed: Dict[int, str] = field(default_factory=dict)
+    # Objects meshed with a triangle bound too coarse for their size. Not failures --
+    # they produce a closed, plausible mesh whose volume is simply too small, which is
+    # precisely why they need saying out loud rather than being left to inspection.
+    warnings: List[str] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.meshes)
@@ -105,6 +112,9 @@ class FieldMeshes:
             lines.append(f"skipped (too small) : {len(self.skipped_small)}")
         if self.skipped_border:
             lines.append(f"skipped (at border) : {len(self.skipped_border)}")
+        if self.warnings:
+            lines.append(f"maxrad too coarse   : {len(self.warnings)} object(s); "
+                         f"e.g. {self.warnings[0]}")
         if self.failed:
             lines.append(f"failed to mesh      : {len(self.failed)} "
                          f"{sorted(self.failed)[:5]}")
@@ -209,6 +219,8 @@ def mesh_field(
     frame_index: int = 0,
     iso2mesh_bin: str = "",
     verbose: bool = False,
+    isovalue: float = DEFAULT_ISOVALUE,
+    maxrad_units: str = "voxels",
 ) -> FieldMeshes:
     """Mesh every labelled object in one field.
 
@@ -222,7 +234,7 @@ def mesh_field(
     ``FieldMeshes.failed`` and the rest continue.
     """
     spacing = np.asarray(spacing_zyx_um, dtype=np.float64)
-    # Arity first, as mesh.mesh_nucleus does. Without it a scalar or 2-tuple sails through
+    # Arity first, as mesh.mesh_object does. Without it a scalar or 2-tuple sails through
     # the isotropy test (min == max) and fails later on `spacing[0]` with an IndexError
     # instead of the MeshingError the caller handles.
     if spacing.size != 3:
@@ -256,10 +268,18 @@ def mesh_field(
             continue
 
         try:
+            # Per object: "voxels" and "um" give the same answer for every object,
+            # but "relative" deliberately does not -- that is the point of it.
+            maxrad_vox = resolve_maxrad(maxrad, maxrad_units, float(voxel_size),
+                                        int(sub.sum()))
+            warning = warn_if_maxrad_coarse(maxrad_vox, int(sub.sum()),
+                                            f"label {label_id}")
+            if warning:
+                result.warnings.append(warning)
             vertices_vox, faces = generate_mesh(
-                sub, maxrad=maxrad, area_frac=area_frac,
+                sub, maxrad=maxrad_vox, area_frac=area_frac,
                 smoothing_iterations=smoothing_iterations,
-                alpha=alpha, beta=beta, verbose=verbose,
+                alpha=alpha, beta=beta, verbose=verbose, isovalue=isovalue,
             )
             # Back into field coordinates, then into microns, so every object shares one
             # frame of reference and the field can be rendered as a single scene.

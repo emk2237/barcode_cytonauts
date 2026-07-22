@@ -71,6 +71,11 @@ class VolumeStack:
     # Without it the two are indistinguishable downstream, which is how a file carrying no
     # timing at all could be reported as "1 s from the file".
     timing_from_file: bool = False
+    # WHERE in the file it came from, for the message `resolve_frame_interval` prints.
+    # The two sources deserve different amounts of trust and should not be described in
+    # the same words: an ImageJ `finterval` is routinely the z dwell or a leftover 1,
+    # whereas an ND2's time loop states the period the acquisition was programmed with.
+    timing_source: str = ""
     # What the file itself claimed, when that differs from `axes` because the user
     # supplied an override. Kept so provenance records the reinterpretation.
     declared_axes: str = None
@@ -336,8 +341,176 @@ def _xy_spacing_from_tags(page, unit_name=None) -> Optional[float]:
     return um_per_unit / px_per_unit
 
 
+TIFF_SUFFIXES = (".tif", ".tiff")
+ND2_SUFFIX = ".nd2"
+SUPPORTED_SUFFIXES = TIFF_SUFFIXES + (ND2_SUFFIX,)
+
+
+def require_supported(path: str) -> None:
+    """Reject input this module cannot read, with a message that says what to do.
+
+    ``utils.setup.find_files`` also accepts ``.mp4``/``.avi``, so a folder of those is
+    happily discovered and then handed to a reader that fails per file with something
+    unhelpful about file magic.
+    """
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix in SUPPORTED_SUFFIXES:
+        return
+    raise ValueError(
+        f"The volumetric modes read TIFF and ND2, but got "
+        f"'{suffix or 'no extension'}': {os.path.basename(path)}. Convert it in "
+        f"ImageJ/FIJI first (File > Save As > Tiff), saving as a hyperstack so the axis "
+        f"order and z spacing are carried in the metadata."
+    )
+
+
+# Kept as an alias: this used to be the TIFF-only gate, and external callers (and the
+# tests that pin the ND2 rejection) still name it.
+def require_tiff(path: str) -> None:
+    """Deprecated alias for :func:`require_supported`. ND2 is now read directly."""
+    require_supported(path)
+
+
+def _nd2_frame_interval_s(handle) -> Optional[float]:
+    """Seconds between timepoints, from the ND2's own acquisition loop.
+
+    Preferred over the per-frame event timestamps: the loop states the *requested*
+    period, which is what "the spacing between timepoints" means, whereas the events are
+    wall-clock arrival times that drift and, on a z-series, carry one entry per PLANE
+    rather than per timepoint -- so differencing them yields the z dwell, which is
+    exactly the confusion ``resolve_frame_interval`` exists to prevent.
+
+    Returns None when the file declares no time loop, which is the honest answer for a
+    single-timepoint z-stack.
+    """
+    try:
+        from nd2 import structures as nd2_structures
+    except Exception:                                   # pragma: no cover - import guard
+        return None
+
+    for loop in getattr(handle, "experiment", None) or []:
+        params = getattr(loop, "parameters", None)
+        if isinstance(loop, getattr(nd2_structures, "TimeLoop", ())):
+            period_ms = getattr(params, "periodMs", None)
+            if period_ms:
+                return float(period_ms) / 1000.0
+        if isinstance(loop, getattr(nd2_structures, "NETimeLoop", ())):
+            # A multi-period ("ND" time) acquisition. Only a single uniform period can be
+            # represented by one frame interval, so anything else is declined rather than
+            # averaged -- an averaged period is wrong for every timepoint individually.
+            periods = [p for p in (getattr(params, "periods", None) or [])
+                       if getattr(p, "periodMs", None)]
+            unique = {round(float(p.periodMs), 6) for p in periods}
+            if len(unique) == 1:
+                return float(unique.pop()) / 1000.0
+            if len(unique) > 1:
+                print(
+                    f"  {os.path.basename(handle.path)}: the ND2 declares "
+                    f"{len(unique)} different time periods, so no single frame interval "
+                    f"describes it; set Frame Interval explicitly.",
+                    flush=True,
+                )
+            return None
+    return None
+
+
+def _nd2_z_step_um(handle) -> Optional[float]:
+    """Z step from the ND2's z-stack loop, as a fallback for ``voxel_size().z``."""
+    try:
+        from nd2 import structures as nd2_structures
+    except Exception:                                   # pragma: no cover - import guard
+        return None
+
+    for loop in getattr(handle, "experiment", None) or []:
+        if isinstance(loop, getattr(nd2_structures, "ZStackLoop", ())):
+            step = getattr(getattr(loop, "parameters", None), "stepUm", None)
+            if step:
+                return abs(float(step))
+    return None
+
+
+def _read_nd2(path: str):
+    """Load an ND2 as ``(array, axes, z_um, xy_um, interval_s, metadata)``.
+
+    ND2 states its own axis order and voxel size, which is what this module wants and
+    what a TIFF so often lacks -- so there is no guessing here either.
+
+    Note this is not the same as the 2D branch's ND2 path in ``utils/reader.py``, which
+    *rejects* anything with a Z axis ("Z-stack identified, skipping to next file"). That
+    left a volumetric ND2 readable by neither pipeline.
+    """
+    import nd2
+
+    with nd2.ND2File(path) as handle:
+        sizes = dict(handle.sizes)
+        axes = "".join(sizes.keys())
+
+        # 'P' (multi-point) and friends are not a data axis this module can collapse:
+        # each position is a different field of view and averaging or concatenating them
+        # would silently pool unrelated cells.
+        unsupported = set(axes) - _KNOWN_AXES
+        if unsupported:
+            raise ValueError(
+                f"{os.path.basename(path)}: ND2 declares axes {axes!r}, which contains "
+                f"{sorted(unsupported)!r}. Multi-point and other extra loops are not "
+                f"supported -- split the file into one series per position first "
+                f"(NIS-Elements: File > Save As, or Fiji's Bio-Formats importer with "
+                f"'Split positions')."
+            )
+
+        # Lazily, so only the channel actually being analysed is ever materialised.
+        # `handle.asarray()` reads EVERY channel first and the shared code below then
+        # throws all but one away -- on a 2-channel 11x42x2048x2048 series that is 7.2 GB
+        # resident to produce a 3.6 GB result, and these files only get larger. The
+        # reordering and channel pick downstream go through numpy's dispatch, which dask
+        # implements, so the array is not read until `np.ascontiguousarray` at the end.
+        # Falls back to an eager read if dask is unavailable; it is not a hard dependency.
+        try:
+            import warnings
+
+            import dask.array  # noqa: F401  (presence check)
+
+            with warnings.catch_warnings():
+                # dask pickles the handle to tokenize the array, and the throwaway copy
+                # trips nd2's "file not closed before garbage collection" warning. It
+                # describes dask's internals, not anything the user did, and printing it
+                # against their own file reads as a problem with the data.
+                warnings.filterwarnings(
+                    "ignore", message=".*not closed before garbage collection.*")
+                array = handle.to_dask()
+        except Exception:
+            array = np.asarray(handle.asarray())
+        voxel = handle.voxel_size()
+        xy_um = float(voxel.x) if getattr(voxel, "x", 0) else None
+        z_um = float(voxel.z) if getattr(voxel, "z", 0) else None
+        if z_um is None:
+            z_um = _nd2_z_step_um(handle)
+        interval_s = _nd2_frame_interval_s(handle)
+        metadata = {
+            "nd2": {
+                "sizes": sizes,
+                "voxel_size_xyz_um": tuple(float(v) for v in voxel),
+                "frame_interval_s": interval_s,
+            },
+        }
+
+    if array.ndim != len(axes):
+        raise ValueError(
+            f"{os.path.basename(path)}: ND2 declares axes {axes!r} but the array is "
+            f"{array.ndim}-dimensional {array.shape}."
+        )
+    return array, axes, z_um, xy_um, interval_s, metadata
+
+
 def read_axes(path: str) -> Tuple[str, Tuple[int, ...]]:
     """Return the declared axis order and shape without loading pixel data."""
+    require_supported(path)
+    if os.path.splitext(path)[1].lower() == ND2_SUFFIX:
+        import nd2
+
+        with nd2.ND2File(path) as handle:
+            sizes = dict(handle.sizes)
+        return "".join(sizes.keys()), tuple(int(v) for v in sizes.values())
     with tifffile.TiffFile(path) as tf:
         series = tf.series[0]
         return series.axes, tuple(int(v) for v in series.shape)
@@ -363,13 +536,33 @@ def read_volume(
     so it also rescues the ``IQS`` "undetermined axis" files this module otherwise
     refuses. The distinction the module keeps is between guessing and being told.
     """
-    with tifffile.TiffFile(path) as tf:
-        series = tf.series[0]
-        axes = series.axes
-        array = series.asarray()
-        ij = tf.imagej_metadata or {}
-        unit_name = ij.get("unit")
-        tag_xy = _xy_spacing_from_tags(tf.pages[0], unit_name)
+    require_supported(path)
+    if os.path.splitext(path)[1].lower() == ND2_SUFFIX:
+        array, axes, z_declared, tag_xy, file_interval, metadata_source = _read_nd2(path)
+        unit_name = "micron"          # nd2 reports voxel size in microns by definition
+        timing_source = "the ND2's time loop"
+    else:
+        timing_source = "the file's ImageJ finterval tag"
+        with tifffile.TiffFile(path) as tf:
+            series = tf.series[0]
+            axes = series.axes
+            array = series.asarray()
+            ij = tf.imagej_metadata or {}
+            unit_name = ij.get("unit")
+            tag_xy = _xy_spacing_from_tags(tf.pages[0], unit_name)
+
+        # ImageJ's `spacing` is stated in the same `unit` as the lateral calibration, so a
+        # nm- or inch-calibrated stack needs converting rather than reading as microns.
+        z_declared = ij.get("spacing")
+        if z_declared is not None and unit_name is not None:
+            um_per_unit = unit_to_um(unit_name)
+            z_declared = None if um_per_unit is None else float(z_declared) * um_per_unit
+        file_interval = ij.get("finterval")
+        metadata_source = {
+            "imagej": {k: v for k, v in ij.items() if k not in ("Labels", "LUTs")},
+            "xresolution_um_per_px": tag_xy,
+            "unit": unit_name,
+        }
 
     declared = axes
     if axes_override:
@@ -381,14 +574,14 @@ def read_volume(
     unknown = set(axes) & _UNKNOWN_AXES
     if unknown:
         raise ValueError(
-            f"{os.path.basename(path)}: TIFF declares axes {axes!r}, which contains "
+            f"{os.path.basename(path)}: file declares axes {axes!r}, which contains "
             f"undetermined axes {sorted(unknown)!r}. BARCODE will not guess whether "
             f"these are Z or T — re-save as an ImageJ hyperstack with explicit axes."
         )
     unsupported = set(axes) - _KNOWN_AXES
     if unsupported:
         raise ValueError(
-            f"{os.path.basename(path)}: unsupported TIFF axes {sorted(unsupported)!r} "
+            f"{os.path.basename(path)}: unsupported axes {sorted(unsupported)!r} "
             f"in {axes!r}; expected some arrangement of T, Z, C, Y, X."
         )
     if "Y" not in axes or "X" not in axes:
@@ -418,20 +611,21 @@ def read_volume(
     data = np.ascontiguousarray(array[:, :, channel])
 
     # Physical spacing: explicit argument > file metadata > warn-and-default.
-    # ImageJ's `spacing` is stated in the same `unit` as the lateral calibration, so a
-    # nm- or inch-calibrated stack needs converting rather than reading as microns.
-    z_declared = ij.get("spacing")
-    if z_declared is not None and unit_name is not None:
-        um_per_unit = unit_to_um(unit_name)
-        z_declared = None if um_per_unit is None else float(z_declared) * um_per_unit
-
+    # Both readers have already reduced their own metadata to microns above.
     z_um = z_step_um if z_step_um is not None else z_declared
     xy_um = xy_step_um if xy_step_um is not None else tag_xy
-    exposure = exposure_time_s if exposure_time_s is not None else ij.get("finterval")
-    # Whether the timing came from anywhere real. Without this the fallback below is
-    # indistinguishable from a genuine 1 s interval, and the message that exists to warn
-    # about exactly that could never fire.
-    timing_from_file = exposure is not None
+    # `timing_from_file` must describe the FILE, so it is decided from the file's own
+    # value before the caller's override is folded in. Deriving it from the merged value
+    # made a caller-supplied exposure_time_s report as coming from the file, which is the
+    # one claim the flag exists to make honestly. It is load-bearing for Speed.
+    #
+    # ND2 is the format where this finally pays off: an ImageJ `finterval` is routinely
+    # the z dwell or a leftover 1, which is why `resolve_frame_interval` distrusts it,
+    # whereas an ND2's time loop states the real period between timepoints. Both arrive
+    # here as `file_interval`; the difference is that an ND2 z-stack with no time loop
+    # reports None rather than a misleading number.
+    timing_from_file = file_interval is not None
+    exposure = exposure_time_s if exposure_time_s is not None else file_interval
 
     if z_um is None:
         print(
@@ -455,15 +649,12 @@ def read_volume(
         xy_step_um=float(xy_um),
         exposure_time_s=float(exposure if exposure is not None else 1.0),
         timing_from_file=timing_from_file,
+        timing_source=timing_source if timing_from_file else "",
         axes=effective_axes,
         declared_axes=declared,
         source_path=path,
         channel=channel,
-        metadata_source={
-            "imagej": {k: v for k, v in ij.items() if k not in ("Labels", "LUTs")},
-            "xresolution_um_per_px": tag_xy,
-            "unit": unit_name,
-        },
+        metadata_source=metadata_source,
     )
 
 

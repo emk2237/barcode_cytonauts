@@ -1,4 +1,8 @@
-"""Surface meshing of a segmented 3D nucleus.
+"""Surface meshing of a segmented 3D object.
+
+Not nucleus-specific despite its provenance: the MATLAB original meshed nuclei, and
+this meshes whatever object it is handed -- a nucleus, a cell, one label out of a
+Cellpose field.
 
 A port of the meshing step in ``TCell-3D-Morphodynamics``
 (``src/morphology/mesh/generate_mesh.m`` plus the mesh-derived scalars computed at
@@ -31,7 +35,7 @@ Conventions worth knowing before reading further:
 * **Vertices come out in voxel units** and are scaled by the isotropic voxel size at
   the end, exactly as MATLAB does (``V = V * params.psize``). ``maxrad`` is therefore
   in voxels, and the mask must be on an isotropic grid for it to mean the same thing
-  in every direction -- :func:`mesh_nucleus` enforces that.
+  in every direction -- :func:`mesh_object` enforces that.
 * iso2mesh's vertices sit in a 1-based voxel frame (a vertex at array index 0 comes
   back as 1.0). That offset is left in place for parity with MATLAB; it cancels out of
   every extent- or size-based metric, and only shifts absolute ``z_min``/``z_max``
@@ -48,6 +52,14 @@ fallback: it would silently produce meshes that are not comparable to the MATLAB
 
 Agreement with MATLAB, and where it comes from
 ----------------------------------------------
+**This table describes ``mesh_isovalue=0.99``, which is no longer the default.** MATLAB
+extracts its surface at 0.99, and reproducing MATLAB means reproducing that choice --
+including its ~0.7-voxel inward bias (see :data:`DEFAULT_ISOVALUE`). The default is now
+0.5, which is geometrically correct and therefore differs from MATLAB by roughly the
+size of that bias: about 12% in volume on a 16-voxel-radius object, more on smaller ones.
+Set ``mesh_isovalue = 0.99`` to reproduce the numbers below, or any mesh output produced
+before the default changed.
+
 Checked against ``Jurkats_live_Control_04142022_results.mat``, meshing the same
 ``Cell_N_SegMask.tif`` the MATLAB run used (cells 1, 11, 12; frames 1, 2, 8):
 
@@ -107,8 +119,129 @@ from skimage.measure import label, regionprops_table
 _ISOTROPY_TOLERANCE_UM = 1e-9
 
 
+# Where the surface is placed inside a 0/1 mask. 0.5 is the boundary between the last
+# foreground voxel and the first background one, which is what a binary mask means.
+#
+# This was 0.99 (matching the MATLAB original), and that is not a cosmetic difference.
+# At 0.99 the surface is pulled onto the centres of the outermost FOREGROUND voxels, so
+# the mesh sits roughly 0.7 voxels inside the object on every side. Because that inset is
+# a constant in voxels, the volume error scales as ~3 x inset / radius -- it is small for
+# a big object and severe for a small one, which is what made it hard to notice:
+#
+#     sphere radius (vox)      32      16       8       4
+#     mesh volume at 0.99   -9.0%  -25.1%  -37.1%  -67.3%
+#     mesh volume at 0.5    -0.0%   +0.1%   -0.4%       -     (maxrad 1)
+#
+# Measured by ``scripts/validate_phantoms.py`` against closed forms. The voxel-counted
+# volume was unaffected throughout and agrees with the Allen Institute's independent
+# per-cell measurements to ~1.5%, which is how the discrepancy was localised to meshing.
+#
+# 0.5 is the boundary between the last foreground voxel and the first background one,
+# which is what a binary mask means, and on rounded objects it is also the most accurate
+# value measured (+0.09% on a 16-voxel sphere).
+#
+# One caveat, recorded because it is easy to rediscover as a mystery. On a 0/1 field this
+# level passes exactly through voxel-face midpoints, so the surface is geometrically
+# ambiguous and cgalsurf's arbitrary interior seed decides it. On shapes whose faces lie
+# ON those planes -- axis-aligned cuboids, which real specimens are not -- congruent
+# objects can then mesh to visibly different volumes. If that is ever a problem for a
+# genuinely box-like specimen, nudging mesh_isovalue to 0.52 removes it for about 0.3%
+# in accuracy; it is not the default because tuning a global constant against the one
+# pathological shape is the wrong trade.
+DEFAULT_ISOVALUE = 0.5
+LEGACY_ISOVALUE = 0.99
+
+
 class MeshingError(RuntimeError):
     """Raised when a mesh cannot be produced or is unusable."""
+
+
+def equivalent_radius_voxels(object_voxels: float) -> float:
+    """Radius of a sphere with the same voxel count -- the object's own length scale."""
+    return float((3.0 * max(float(object_voxels), 1.0) / (4.0 * np.pi)) ** (1.0 / 3.0))
+
+
+# Above this ratio of maxrad to the object's equivalent radius, the triangles are a
+# large fraction of the object and the mesh loses volume fast. Measured on spheres:
+# 0.08 -> 0.3% error, 0.13 -> 0.9%, 0.31 -> 7.4%. 0.15 is the point past which the
+# error stops being negligible.
+COARSE_MAXRAD_RATIO = 0.15
+
+
+def resolve_maxrad(maxrad: float, units: str, voxel_size_um: float,
+                   object_voxels: Optional[float] = None) -> float:
+    """Convert a triangle-size bound to voxels, which is what ``v2s`` wants.
+
+    ``maxrad`` bounds the triangle size and is the single biggest control on mesh
+    accuracy. Measured against closed-form spheres:
+
+        object radius (vox)      65      40      16      16
+        maxrad (vox)              5       5       5       2
+        surface area / exact  0.997   0.991   0.926   0.993
+
+    One setting, four answers, because what matters is maxrad relative to the OBJECT.
+    Hence three ways to say it:
+
+    * ``"voxels"``   as stored -- a different physical size on every dataset, and a
+                     different fraction of every object. The historical meaning.
+    * ``"um"``       microns, converted with the isotropic voxel size, so one setting
+                     means one physical size across acquisitions at different sampling.
+    * ``"relative"`` a fraction of THIS object's equivalent-sphere radius, resolved per
+                     object. The only one that holds accuracy constant across a field
+                     containing objects of very different sizes; 0.1 is a good value.
+
+    ``object_voxels`` is the object's voxel count, required only for ``"relative"``.
+    """
+    text = str(units or "voxels").strip().lower()
+    if text in ("voxel", "voxels", "vox", ""):
+        return float(maxrad)
+    if text in ("um", "µm", "micron", "microns", "micrometer", "micrometre"):
+        if voxel_size_um <= 0:
+            raise MeshingError(
+                f"mesh_maxrad is given in microns ({maxrad}) but the voxel size is "
+                f"{voxel_size_um}; cannot convert. Set the spacing, or use voxels."
+            )
+        return float(maxrad) / float(voxel_size_um)
+    if text in ("relative", "fraction", "rel"):
+        if object_voxels is None:
+            raise MeshingError(
+                "mesh_maxrad_units='relative' needs the object's size, which is only "
+                "known where the mask is. Call through mesh_object or mesh_field."
+            )
+        return max(0.25, float(maxrad) * equivalent_radius_voxels(object_voxels))
+    raise MeshingError(
+        f"Unknown maxrad units {units!r}; expected 'voxels', 'um' or 'relative'."
+    )
+
+
+def warn_if_maxrad_coarse(maxrad_vox: float, object_voxels: float,
+                          label: str = "") -> Optional[str]:
+    """Say so when the triangle bound is large relative to the object.
+
+    Silence here is how a 30% volume error reaches a figure: nothing else in the chain
+    fails, the mesh is closed and plausible, and only its size is wrong.
+    """
+    radius = equivalent_radius_voxels(object_voxels)
+    if radius <= 0 or maxrad_vox / radius <= COARSE_MAXRAD_RATIO:
+        return None
+    where = f"{label}: " if label else ""
+    return (
+        f"{where}maxrad {maxrad_vox:.2f} vox is {maxrad_vox / radius:.0%} of this "
+        f"object's radius ({radius:.1f} vox). Above ~{COARSE_MAXRAD_RATIO:.0%} the mesh "
+        f"loses volume quickly -- expect several percent, tens of percent past ~30%. "
+        f"Lower mesh_maxrad, or set mesh_maxrad_units='relative'."
+    )
+
+
+def maxrad_from_config(config, voxel_size_um: float,
+                       object_voxels: Optional[float] = None) -> float:
+    """``config.mesh_maxrad`` in voxels, honouring ``mesh_maxrad_units``."""
+    return resolve_maxrad(
+        getattr(config, "mesh_maxrad", 5.0),
+        getattr(config, "mesh_maxrad_units", "voxels"),
+        voxel_size_um,
+        object_voxels,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -428,11 +561,15 @@ def generate_mesh(
     beta: float = 0.5,
     matlab_compat: bool = False,
     verbose: bool = False,
+    isovalue: float = DEFAULT_ISOVALUE,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Port of ``generate_mesh.m``. Returns ``(vertices_voxels, faces_1based)``.
 
     ``mask`` is a boolean/0-1 volume on an **isotropic** grid; ``maxrad`` is
     ``cgalsurf``'s ``radbound`` in voxels.
+
+    ``isovalue`` is where the surface is placed within the 0/1 mask, and it matters more
+    than anything else here. See :data:`DEFAULT_ISOVALUE`.
 
     The area filter deserves a note. Both variants compute the same thing in spirit --
     the fraction of faces that are not part of the small spurious node clusters
@@ -453,12 +590,36 @@ def generate_mesh(
     if not binary.any():
         raise MeshingError("Cannot mesh an empty mask.")
 
-    # 1) Surface extraction. Isovalue 0.99 on a 0/1 volume, radbound = maxrad.
+    # One voxel of background on every side before the surface is extracted. ``v2s`` does
+    # not close the surface at the array boundary, so an object touching a face came out
+    # OPEN -- and that is the normal case here, not an exception: `crop_to_mask` defaults
+    # to False so the mask spans the acquired field, nuclei clipped by the top or bottom
+    # of the stack are expected (`curvature.identify_bottom_top_faces` exists only for
+    # them), and `resample._resample_array_to_reference` extrapolates the last acquired
+    # plane into the isotropic overhang, so a mask that is foreground on the last acquired
+    # slice is foreground on the literal last index.
+    #
+    # An open surface has no translation-invariant volume: `mesh_volume` is a signed
+    # tetrahedron sum from the coordinate origin, so a hole at height z contributes about
+    # +/-A_hole*z/3 -- with full-field vertices, of the same order as the nucleus itself.
+    # Surface area is short by the missing cap, sphericity and equivalent radius inherit
+    # both, and `outward = signed >= 0` becomes unreliable, which `curvature` uses to
+    # decide winding -- so a badly clipped object can have every curvature sign inverted.
+    #
+    # `mesh_field.iter_objects` already pads for exactly this reason; the single-object
+    # path did not. Padding unconditionally is safe rather than conditional-on-touching:
+    # an extra background layer where background already exists cannot move the
+    # isosurface, so meshes that were already closed are bit-for-bit unchanged. The pad
+    # is subtracted back off the vertices below, leaving the caller's coordinate frame
+    # exactly as it was.
+    binary = np.pad(binary, 1, mode="constant", constant_values=0)
+
+    # 1) Surface extraction at ``isovalue``, radbound = maxrad.
     #    v2s returns faces as (M, 4): three 1-based node indices plus a region id.
     vertices, faces_raw = _backend(
-        v2s, "v2s", binary, 0.99, float(maxrad), verbose=verbose
+        v2s, "v2s", binary, float(isovalue), float(maxrad), verbose=verbose
     )[:2]
-    vertices = np.asarray(vertices, dtype=np.float64)[:, :3]
+    vertices = np.asarray(vertices, dtype=np.float64)[:, :3] - 1.0
     faces_raw = np.asarray(faces_raw)
     if faces_raw.size == 0:
         raise MeshingError("v2s produced no faces; is the mask a single voxel?")
@@ -700,7 +861,7 @@ def mesh_geometry(
 # entry point
 # --------------------------------------------------------------------------- #
 @dataclass
-class NucleusMesh:
+class ObjectMesh:
     """A meshed nucleus: vertices in microns (z, y, x), 1-based faces, and scalars."""
 
     vertices_um: np.ndarray
@@ -710,7 +871,7 @@ class NucleusMesh:
     curvature: Optional["CurvatureResults"] = None
 
 
-def mesh_nucleus(
+def mesh_object(
     mask_zyx: np.ndarray,
     spacing_zyx_um: Sequence[float],
     maxrad: float = 5.0,
@@ -722,8 +883,10 @@ def mesh_nucleus(
     verbose: bool = False,
     frame_index: int = 0,
     solidity: bool = True,
-) -> NucleusMesh:
-    """Mesh one segmented nucleus and measure it.
+    isovalue: float = DEFAULT_ISOVALUE,
+    maxrad_units: str = "voxels",
+) -> ObjectMesh:
+    """Mesh one segmented object and measure it.
 
     ``solidity`` controls only the voxel-count convex hull, which is the one costly
     extra (a qhull build plus a point-in-hull test over the bounding box); the geometric
@@ -744,8 +907,15 @@ def mesh_nucleus(
         )
 
     binary = largest_component(mask_zyx)
+    # Resolved here because "relative" needs the object, and warned here because this is
+    # the last point that knows both the setting and what it is being applied to.
+    maxrad = resolve_maxrad(maxrad, maxrad_units, float(spacing[0]), int(binary.sum()))
+    warning = warn_if_maxrad_coarse(maxrad, int(binary.sum()), f"frame {frame_index}")
+    if warning:
+        print(f"  {warning}", flush=True)
     vertices_vox, faces = generate_mesh(
         binary,
+        isovalue=isovalue,
         maxrad=maxrad,
         area_frac=area_frac,
         smoothing_iterations=smoothing_iterations,
@@ -766,7 +936,7 @@ def mesh_nucleus(
         mask=binary,
         voxel_size_um=voxel_size,
     )
-    return NucleusMesh(
+    return ObjectMesh(
         vertices_um=vertices_um, faces=faces, geometry=geometry, frame_index=frame_index
     )
 
@@ -802,14 +972,18 @@ def mesh_series(
     frame_indices: Sequence[int],
     config,
     verbose: bool = False,
-) -> List[NucleusMesh]:
+) -> List[ObjectMesh]:
     """Mesh the analysed timepoints of a ``(T, Z, Y, X)`` mask series."""
     ensure_iso2mesh_binaries(getattr(config, "mesh_iso2mesh_bin", "") or "")
+    # The grid is isotropic by the time meshing runs, so any axis gives the voxel size.
+    units = getattr(config, "mesh_maxrad_units", "voxels")
     meshes = [
-        mesh_nucleus(
+        mesh_object(
             masks[index],
             spacing_zyx_um,
-            maxrad=config.mesh_maxrad,
+            maxrad=getattr(config, "mesh_maxrad", 5.0),
+            maxrad_units=units,
+            isovalue=getattr(config, "mesh_isovalue", DEFAULT_ISOVALUE),
             area_frac=config.mesh_area_frac,
             smoothing_iterations=config.mesh_smoothing_iterations,
             alpha=config.mesh_smoothing_alpha,
@@ -827,6 +1001,11 @@ def mesh_series(
         from analysis.volumetric.curvature import analyze_curvature
 
         for mesh in meshes:
-            mesh.curvature = analyze_curvature(mesh.vertices_um, mesh.faces)
+            mesh.curvature = analyze_curvature(
+                mesh.vertices_um,
+                mesh.faces,
+                exclude_caps=bool(getattr(config, "curvature_exclude_caps", False)),
+                outlier_limit=float(getattr(config, "curvature_outlier_limit", 0.0)),
+            )
 
     return meshes

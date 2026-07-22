@@ -20,6 +20,14 @@ def add_mode_arguments(parser: argparse.ArgumentParser, default: str = "xyzt") -
         help="; ".join(f"{k}: {m.label}" for k, m in MODES.items()),
     )
     group.add_argument(
+        "--rows", default="auto",
+        choices=["auto", "file", "timepoint", "slice", "object"],
+        help="what ONE ROW of the barcode is. The barcode normalises per column across "
+             "rows, so this is what decides what is compared. 'auto' picks from the "
+             "data -- many objects -> object, else many timepoints -> timepoint, else "
+             "file -- and prints its choice (default: auto)",
+    )
+    group.add_argument(
         "--z-units", default="acquired", choices=["acquired", "isotropic", "microns"],
         help="how --z-start/--z-end are read. 'acquired' indexes the stack as acquired; "
              "'isotropic' indexes the finer isotropic grid a mask lives on; 'microns' is "
@@ -61,6 +69,13 @@ def add_mode_arguments(parser: argparse.ArgumentParser, default: str = "xyzt") -
     group.add_argument(
         "--z-step", type=float, default=0, metavar="UM",
         help="microns between z slices, overriding the file's ImageJ 'spacing'",
+    )
+    group.add_argument(
+        "--mask-spacing", type=float, default=0, metavar="UM",
+        help="voxel spacing of the segmentation, isotropic. 0 means 'isotropic at the "
+             "image xy step', which is right for masks exported on a finer isotropic "
+             "grid but WRONG for a mask on the acquired grid -- pass the image's z step "
+             "for those, or the mask is resampled to the wrong physical depth",
     )
     group.add_argument(
         "--frame-interval", type=float, default=0, metavar="SECONDS",
@@ -118,6 +133,24 @@ def add_metric_arguments(parser: argparse.ArgumentParser) -> None:
              "reason rather than a misleading 0",
     )
     group.add_argument(
+        "--object-mesh", action="store_true",
+        help="mesh EVERY object rather than only the largest, giving per-object "
+             "sphericity, solidity, concavity, aspect ratio and curvature. Without it "
+             "those columns are empty for object rows, because a whole-field mesh "
+             "describes one cell. Costs ~2.5 s per object",
+    )
+    group.add_argument(
+        "--object-mesh-limit", type=int, default=0, metavar="N",
+        help="mesh only the first N objects (0 = all). For iterating on settings without "
+             "paying ~35 min a field; the rest get NaN shape columns and the run says so",
+    )
+    group.add_argument(
+        "--fingerprint", action="store_true",
+        help="write a per-volume card (projections, grouped metrics, distributions). "
+             "For inspecting ONE run closely; the barcode is the tool for comparing "
+             "many, so this is off unless asked for",
+    )
+    group.add_argument(
         "--list-metrics", action="store_true",
         help="print the metrics this mode would produce, then exit",
     )
@@ -127,6 +160,7 @@ def apply_common(config: BarcodeConfig, args) -> BarcodeConfig:
     """Copy the shared options onto a config."""
     v = config.volumetric
     v.analysis_mode = getattr(args, "mode", v.analysis_mode)
+    v.row_axis = getattr(args, "rows", "auto")
     v.z_start = getattr(args, "z_start", 0)
     v.z_end = getattr(args, "z_end", 0)
     v.z_range_units = getattr(args, "z_units", "acquired")
@@ -136,11 +170,20 @@ def apply_common(config: BarcodeConfig, args) -> BarcodeConfig:
     v.axes_override = getattr(args, "axes", "") or ""
     v.xy_step_um = getattr(args, "xy_step", 0) or v.xy_step_um
     v.z_step_um = getattr(args, "z_step", 0) or v.z_step_um
+    v.mask_spacing_um = getattr(args, "mask_spacing", 0) or v.mask_spacing_um
     v.enable_component_stats = getattr(args, "component_stats", False)
     v.enable_curvature_range = getattr(args, "curvature_range", False)
     v.enable_slice_profile = getattr(args, "slice_profile", False)
     v.enable_mask_intensity = getattr(args, "mask_intensity", False)
     v.enable_packing_topology = getattr(args, "packing", False)
+    v.write_fingerprint = getattr(args, "fingerprint", False)
+    v.object_mesh = getattr(args, "object_mesh", False)
+    if v.object_mesh:
+        # Curvature is cheap next to the meshing itself, and Mean Curvature <H> is one of
+        # the per-object columns -- leaving it empty after paying for the meshes is worse
+        # than the few percent it costs.
+        v.mesh_curvature = True
+    v.object_mesh_limit = getattr(args, "object_mesh_limit", 0)
     v.frame_interval_s = getattr(args, "frame_interval", 0) or v.frame_interval_s
     v.intensity_use_mask = getattr(args, "intensity_in_mask", False)
     config.writer.hidden_barcode_metrics = list(getattr(args, "hide_metric", []))

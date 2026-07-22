@@ -85,11 +85,13 @@ def decimate(source_folder: str, out_root: str, factor: int, xy_um: float, z_um:
         # exactly the round trip a mask segmented on coarse data would have gone
         # through. Nearest-neighbour throughout: these are labels.
         mask_iso = read_tiff_any(mask_path)
-        index = np.clip(
-            np.round(np.linspace(0, mask_iso.shape[0] - 1, volume.shape[0])).astype(int),
-            0, mask_iso.shape[0] - 1)
+        # Decimate by taking every factor-th plane, matching how the image above was
+        # decimated -- NOT by an endpoint-anchored linspace, whose pitch is
+        # (n-1)/(m-1) and silently rescales the object (see _staging).
+        coarse = mask_iso[::factor] if mask_iso.shape[0] >= volume.shape[0] else mask_iso
+        coarse = coarse[:volume.shape[0]] if coarse.shape[0] > volume.shape[0] else coarse
         write_volume(os.path.join(mask_out, f"{stem}_SegMask.tif"),
-                     mask_z_to_isotropic(mask_iso[index], new_z, xy_um), xy_um, xy_um)
+                     mask_z_to_isotropic(coarse, new_z, xy_um), xy_um, xy_um)
     return folder
 
 
@@ -123,7 +125,7 @@ def run_batch(folder: str) -> Optional[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check that physical metrics do not depend on the z sampling.")
-    parser.add_argument("--root", default=r"L:\FF\Hackathon\full_datasets")
+    parser.add_argument("--root", default=r"L:\FF\Hackathon\full_datasets\_open_data")
     parser.add_argument("--dataset", required=True, help="staged folder name")
     parser.add_argument("--factors", type=int, nargs="+", default=[1, 2, 3, 4])
     parser.add_argument("--frames", type=int, default=6,

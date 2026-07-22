@@ -41,9 +41,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 
 from analysis.volumetric.curvature import analyze_curvature
-from analysis.volumetric.mesh import MeshingError, mesh_nucleus
+from analysis.volumetric.mesh import MeshingError, mesh_object
+from scripts._staging import mask_z_to_isotropic
 
-DEFAULT_OUT = r"L:\FF\Hackathon\full_datasets\_validation"
+DEFAULT_OUT = r"L:\FF\Hackathon\full_datasets\_open_data\_validation"
 
 
 # ------------------------------------------------------------------ the phantoms
@@ -175,10 +176,12 @@ def anisotropic_sphere(radius_vox: float, anisotropy: float,
     mask = base.mask
     step = max(1, int(round(anisotropy)))
     coarse = mask[::step]                                  # acquire every step-th slice
-    index = np.clip(np.round(np.linspace(0, coarse.shape[0] - 1,
-                                         coarse.shape[0] * step)).astype(int),
-                    0, coarse.shape[0] - 1)
-    restored = coarse[index]                               # ... and put it back
+    # Restore through the SAME helper staging uses, not a copy of its index arithmetic.
+    # The copy that used to live here carried the endpoint-anchored `linspace` mapping,
+    # whose pitch is (m-1)/(c-1) rather than the intended step -- at 4x that inflates the
+    # voxel count by ~7.5% on its own, which is most of what this sweep used to report as
+    # an anisotropy effect. Calling the real helper means the test cannot drift from it.
+    restored = mask_z_to_isotropic(coarse, spacing_um * step, spacing_um)
     return Phantom(
         name=f"sphere r={radius_vox:g}vox @ {step}x anisotropy",
         mask=restored, spacing_um=spacing_um, truth=base.truth,
@@ -193,6 +196,7 @@ class Measurement:
     phantom: str
     maxrad: float
     voxels: int
+    smoothing: Optional[int] = None
     measured: Dict[str, float] = field(default_factory=dict)
     truth: Dict[str, float] = field(default_factory=dict)
     failed: str = ""
@@ -204,13 +208,22 @@ class Measurement:
         return (m - t) / t
 
 
-def measure(phantom: Phantom, maxrad: float = 5.0,
-            curvature: bool = True) -> Measurement:
+def measure(phantom: Phantom, maxrad: float = 5.0, curvature: bool = True,
+            smoothing: Optional[int] = None) -> Measurement:
+    """``maxrad`` is the triangle-size bound: cgalsurf's radbound, in voxels.
+
+    ``smoothing`` is the other half of the shrinkage. Laplacian-style smoothing pulls a
+    convex surface inward, so it biases volume down independently of how coarsely the
+    surface was triangulated -- which is why reducing maxrad alone cannot reach zero
+    error. Left at None it keeps the pipeline default (10 iterations).
+    """
     spacing = (phantom.spacing_um,) * 3
     out = Measurement(phantom=phantom.name, maxrad=maxrad,
                       voxels=int(phantom.mask.sum()), truth=dict(phantom.truth))
+    extra = {} if smoothing is None else {"smoothing_iterations": smoothing}
+    out.smoothing = smoothing
     try:
-        mesh = mesh_nucleus(phantom.mask, spacing, maxrad=maxrad, solidity=True)
+        mesh = mesh_object(phantom.mask, spacing, maxrad=maxrad, solidity=True, **extra)
     except (MeshingError, Exception) as error:          # meshing is a native backend
         out.failed = f"{type(error).__name__}: {error}"
         return out
@@ -255,13 +268,14 @@ KEYS = ("volume_um3", "voxel_volume_um3", "surface_area_um2", "sphericity",
 def _report(title: str, results: List[Measurement], keys=KEYS) -> None:
     present = [k for k in keys if any(k in r.truth and k in r.measured for r in results)]
     print(f"\n{title}")
-    print(f"{'phantom':<34}{'maxrad':>7}{'voxels':>9}"
+    print(f"{'phantom':<26}{'maxrad':>7}{'smooth':>7}{'voxels':>9}"
           + "".join(f"{k.split('_um')[0][:13]:>14}" for k in present))
-    print("-" * (50 + 14 * len(present)))
+    print("-" * (49 + 14 * len(present)))
     for r in results:
         # maxrad in the row, not just the CSV: a sweep over it prints otherwise
         # identical phantom names, and the reader cannot tell the rows apart.
-        stem = f"{r.phantom:<34}{r.maxrad:>7g}{r.voxels:>9,}"
+        smooth = "dflt" if r.smoothing is None else str(r.smoothing)
+        stem = f"{r.phantom:<26}{r.maxrad:>7g}{smooth:>7}{r.voxels:>9,}"
         if r.failed:
             print(f"{stem}   FAILED {r.failed[:60]}")
             continue
@@ -278,12 +292,42 @@ def sweep_resolution(spacing: float, maxrad: float) -> List[Measurement]:
 
 
 def sweep_maxrad(radius: float, spacing: float) -> List[Measurement]:
-    return [measure(sphere(radius, spacing), m) for m in (1, 2, 3, 5, 8)]
+    """Finer triangles, then no smoothing: the two causes of the shrinkage, separated.
+
+    maxrad below 1 buys progressively less, because at that point the surface is
+    triangulated finely enough that the remaining bias is the smoothing pass, not the
+    triangulation. The last rows turn smoothing off to show what is left.
+    """
+    out = [measure(sphere(radius, spacing), m) for m in (0.5, 0.75, 1, 2, 3, 5, 8)]
+    out += [measure(sphere(radius, spacing), m, smoothing=s)
+            for m in (1, 2, 5) for s in (0, 3)]
+    return out
 
 
 def sweep_anisotropy(radius: float, spacing: float, maxrad: float) -> List[Measurement]:
     return [measure(anisotropic_sphere(radius, a, spacing), maxrad)
             for a in (1, 2, 4, 8, 12)]
+
+
+def sweep_curvature(spacing: float) -> List[Measurement]:
+    """Curvature and saddle detection across a RANGE of shapes, not one of each.
+
+    A single torus gives a single number, which cannot show whether the agreement is
+    systematic or a coincidence. Varying the tube ratio moves the exact saddle fraction
+    over 0.28-0.45 and the exact mean curvature over a factor of three, so a method that
+    merely happened to land near one value cannot track all of them.
+
+    maxrad is set relative to the tube radius, since that -- not the major radius -- is
+    the thin dimension that governs whether the surface can be represented at all.
+    """
+    out: List[Measurement] = []
+    for major, minor in ((16, 8), (16, 6), (20, 6), (24, 6), (24, 4), (30, 4)):
+        out.append(measure(torus(major, minor, spacing), maxrad=max(0.5, minor / 6.0),
+                           curvature=True))
+    for radius in (8, 12, 16, 24, 32):
+        out.append(measure(sphere(radius, spacing), maxrad=max(0.5, radius / 12.0),
+                           curvature=True))
+    return out
 
 
 def sweep_shapes(radius: float, spacing: float, maxrad: float) -> List[Measurement]:
@@ -299,7 +343,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Accuracy of the mesh metrics against closed-form shapes.")
     parser.add_argument("--sweep", default="all",
-                        choices=["all", "resolution", "maxrad", "anisotropy", "shapes"])
+                        choices=["all", "resolution", "maxrad", "anisotropy",
+                                 "shapes", "curvature"])
     parser.add_argument("--radius", type=float, default=16.0,
                         help="sphere radius in voxels for the fixed-radius sweeps")
     parser.add_argument("--spacing", type=float, default=0.1, metavar="UM")
@@ -325,6 +370,10 @@ def main() -> int:
         sweeps.append((
             f"ANISOTROPY  sphere r={args.radius:g}vox, acquired coarsely in z",
             lambda: sweep_anisotropy(args.radius, args.spacing, args.maxrad)))
+    if args.sweep in ("all", "curvature"):
+        sweeps.append((
+            "CURVATURE  tori and spheres, maxrad scaled to the thin dimension",
+            lambda: sweep_curvature(args.spacing)))
     if args.sweep in ("all", "shapes"):
         sweeps.append((
             "SHAPES  does it hold away from a sphere?",
@@ -340,12 +389,12 @@ def main() -> int:
     path = os.path.join(args.out, "phantom_accuracy.csv")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["phantom", "maxrad", "voxels", "metric",
+        writer.writerow(["phantom", "maxrad", "smoothing", "voxels", "metric",
                          "truth", "measured", "relative_error", "failed"])
         for r in everything:
             for key in KEYS:
                 if key in r.truth and (key in r.measured or r.failed):
-                    writer.writerow([r.phantom, r.maxrad, r.voxels, key,
+                    writer.writerow([r.phantom, r.maxrad, r.smoothing, r.voxels, key,
                                      f"{r.truth.get(key, ''):.6g}" if r.truth.get(key) else "",
                                      f"{r.measured.get(key, float('nan')):.6g}",
                                      f"{r.error(key):.6g}", r.failed])
