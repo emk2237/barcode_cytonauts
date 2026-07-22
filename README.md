@@ -1,3 +1,5 @@
+> **Analysing z-stacks or 4D data?** See **[BARCODE4D_README.md](BARCODE4D_README.md)** for the analysis modes (2D + t, 2D over Z, and volumetric 4D), isotropic resampling of anisotropic data, and the volumetric metric families. This document covers the 2D pipeline, which is unchanged.
+
 # Table of Contents
 - [Table of Contents](#table-of-contents)
 - [Installation](#installation)
